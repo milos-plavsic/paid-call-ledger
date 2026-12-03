@@ -1,4 +1,4 @@
-export { LedgerError, type LedgerErrorCode } from './domain/errors.js';
+export { LedgerError, type LedgerErrorCode } from "./domain/errors.js";
 export {
   callReservedPayloadSchema,
   ledgerEventSchema,
@@ -12,13 +12,13 @@ export {
   type ProviderIdentity,
   type ResolutionDecision,
   type UnhashedLedgerEvent,
-} from './domain/schema.js';
+} from "./domain/schema.js";
 export {
   GENESIS_HASH,
   calculateEventHash,
   eventHashInput,
   hashEvent,
-} from './domain/hash.js';
+} from "./domain/hash.js";
 export {
   exposureFor,
   replayEvents,
@@ -27,7 +27,7 @@ export {
   type LedgerState,
   type LogicalKeyState,
   type ReservationPermission,
-} from './domain/replay.js';
+} from "./domain/replay.js";
 export {
   PaidCallLedger,
   type EvidenceInput,
@@ -36,12 +36,12 @@ export {
   type PaidCallLedgerOptions,
   type PolicySelection,
   type ReserveInput,
-} from './ledger.js';
+} from "./ledger.js";
 export {
   executePaidCall,
   type ExecutePaidCallInput,
   type PaidCallResult,
-} from './executor.js';
+} from "./executor.js";
 export {
   AmbiguousProviderError,
   hasLookup,
@@ -52,18 +52,19 @@ export {
   type ProviderAttemptDescriptor,
   type ProviderCallInput,
   type ProviderCallResult,
-} from './reconciler.js';
+} from "./reconciler.js";
 export {
   LookupSimulatedProvider,
   NoLookupSimulatedProvider,
   type SimulationScenario,
-} from './simulator.js';
+} from "./simulator.js";
 export {
   FileLedgerStore,
+  type FileLedgerLockOptions,
   type FileLedgerStoreOptions,
-} from './store/file-store.js';
+} from "./store/file-store.js";
 export type {
   LedgerStore,
   LedgerTransaction,
   VerificationResult,
-} from './store/types.js';
+} from "./store/types.js";

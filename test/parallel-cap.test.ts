@@ -1,14 +1,14 @@
-import { spawn } from 'node:child_process';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { spawn } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from "vitest";
 
-import { PaidCallLedger } from '../src/ledger.js';
-import { acquireFileLock } from '../src/store/file-lock.js';
-import { FileLedgerStore } from '../src/store/file-store.js';
+import { PaidCallLedger } from "../src/ledger.js";
+import { acquireFileLock } from "../src/store/file-lock.js";
+import { FileLedgerStore } from "../src/store/file-store.js";
 
 const cleanup: string[] = [];
 
@@ -24,9 +24,9 @@ async function tempDirectory(): Promise<string> {
 
 afterEach(async () => {
   await Promise.all(
-    cleanup.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    cleanup
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
 
@@ -36,7 +36,7 @@ async function initializedLedger(directory: string): Promise<PaidCallLedger> {
     store: new FileLedgerStore({ directory }),
     idFactory: (prefix) => `${prefix}_setup_${++id}`,
   });
-  await ledger.initialize({ ledgerId: 'ledger_1', currency: 'USD' });
+  await ledger.initialize({ ledgerId: "ledger_1", currency: "USD" });
   await ledger.configurePolicy({
     runCapMicros: 200,
     dayCapMicros: 100,
@@ -45,16 +45,16 @@ async function initializedLedger(directory: string): Promise<PaidCallLedger> {
   return ledger;
 }
 
-describe('cross-process cap transactions', () => {
-  it('allows exactly one of two callers when the day cap fits only one', async () => {
+describe("cross-process cap transactions", () => {
+  it("allows exactly one of two callers when the day cap fits only one", async () => {
     const directory = await tempDirectory();
     await initializedLedger(directory);
-    const gate = join(directory, 'start.gate');
+    const gate = join(directory, "start.gate");
     const tsxCli = fileURLToPath(
-      new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url),
+      new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url),
     );
     const worker = fileURLToPath(
-      new URL('./fixtures/reserve-worker.ts', import.meta.url),
+      new URL("./fixtures/reserve-worker.ts", import.meta.url),
     );
 
     const run = (suffix: string) =>
@@ -62,16 +62,16 @@ describe('cross-process cap transactions', () => {
         const child = spawn(
           process.execPath,
           [tsxCli, worker, directory, gate, suffix],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
+          { stdio: ["ignore", "pipe", "pipe"] },
         );
-        let stdout = '';
-        let stderr = '';
-        child.stdout.setEncoding('utf8');
-        child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (chunk: string) => (stdout += chunk));
-        child.stderr.on('data', (chunk: string) => (stderr += chunk));
-        child.once('error', reject);
-        child.once('exit', (code) => {
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => (stdout += chunk));
+        child.stderr.on("data", (chunk: string) => (stderr += chunk));
+        child.once("error", reject);
+        child.once("exit", (code) => {
           if (code !== 0) {
             reject(new Error(`worker ${suffix} exited ${code}: ${stderr}`));
             return;
@@ -80,26 +80,28 @@ describe('cross-process cap transactions', () => {
         });
       });
 
-    const first = run('a');
-    const second = run('b');
+    const first = run("a");
+    const second = run("b");
     await new Promise((resolve) => setTimeout(resolve, 100));
-    await writeFile(gate, 'go', 'utf8');
+    await writeFile(gate, "go", "utf8");
     const outcomes = await Promise.all([first, second]);
 
     expect(outcomes.filter((outcome) => outcome.ok)).toHaveLength(1);
     expect(outcomes.filter((outcome) => !outcome.ok)).toEqual([
-      { ok: false, code: 'CAP_EXCEEDED' },
+      { ok: false, code: "CAP_EXCEEDED" },
     ]);
-    expect((await new FileLedgerStore({ directory }).read()).attempts.size).toBe(1);
+    expect(
+      (await new FileLedgerStore({ directory }).read()).attempts.size,
+    ).toBe(1);
   });
 });
 
-describe('policy changes while a reservation waits for the lock', () => {
+describe("policy changes while a reservation waits for the lock", () => {
   it.each([
-    ['exact', false, 'POLICY_REVISION_MISMATCH'],
-    ['latest', true, undefined],
+    ["exact", false, "POLICY_REVISION_MISMATCH"],
+    ["latest", true, undefined],
   ] as const)(
-    '%s mode is %s after revision changes first',
+    "%s mode is %s after revision changes first",
     async (mode, succeeds, errorCode) => {
       const directory = await tempDirectory();
       await initializedLedger(directory);
@@ -115,17 +117,17 @@ describe('policy changes while a reservation waits for the lock', () => {
       const waiting = new PaidCallLedger({ store: slowStore });
       const reservation = waiting.reserve({
         logicalKey: `waiting-${mode}`,
-        runId: 'run-waiting',
+        runId: "run-waiting",
         estimatedCostMicros: 150,
         provider: {
-          providerId: 'simulated',
-          accountScope: 'tenant-a',
+          providerId: "simulated",
+          accountScope: "tenant-a",
           lookupKey: `lookup-${mode}`,
         },
         policy:
-          mode === 'exact'
-            ? { mode: 'exact', revision: 1 }
-            : { mode: 'latest' },
+          mode === "exact"
+            ? { mode: "exact", revision: 1 }
+            : { mode: "latest" },
       });
       await new Promise((resolve) => setTimeout(resolve, 30));
 

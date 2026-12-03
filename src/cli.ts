@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL } from "node:url";
 
-import { z, ZodError } from 'zod';
+import { z, ZodError } from "zod";
 
-import { LedgerError } from './domain/errors.js';
-import { PaidCallLedger } from './ledger.js';
-import { FileLedgerStore } from './store/file-store.js';
+import { LedgerError } from "./domain/errors.js";
+import { PaidCallLedger } from "./ledger.js";
+import { FileLedgerStore } from "./store/file-store.js";
 
 const HELP = `Usage:
   paid-call-ledger status --ledger <directory>
@@ -26,7 +26,7 @@ export interface CliIo {
 class CliUsageError extends Error {
   public constructor(message: string) {
     super(message);
-    this.name = 'CliUsageError';
+    this.name = "CliUsageError";
   }
 }
 
@@ -35,8 +35,10 @@ function parseFlags(args: readonly string[]): Map<string, string> {
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
-    if (flag === undefined || !flag.startsWith('--') || value === undefined) {
-      throw new CliUsageError(`Expected --flag value, received ${flag ?? 'end of input'}`);
+    if (flag === undefined || !flag.startsWith("--") || value === undefined) {
+      throw new CliUsageError(
+        `Expected --flag value, received ${flag ?? "end of input"}`,
+      );
     }
     if (flags.has(flag)) throw new CliUsageError(`Duplicate option ${flag}`);
     flags.set(flag, value);
@@ -46,7 +48,8 @@ function parseFlags(args: readonly string[]): Map<string, string> {
 
 function requireFlag(flags: ReadonlyMap<string, string>, name: string): string {
   const value = flags.get(name);
-  if (value === undefined) throw new CliUsageError(`Missing required option ${name}`);
+  if (value === undefined)
+    throw new CliUsageError(`Missing required option ${name}`);
   return value;
 }
 
@@ -55,7 +58,8 @@ function rejectUnknown(
   allowed: readonly string[],
 ): void {
   for (const key of flags.keys()) {
-    if (!allowed.includes(key)) throw new CliUsageError(`Unknown option ${key}`);
+    if (!allowed.includes(key))
+      throw new CliUsageError(`Unknown option ${key}`);
   }
 }
 
@@ -66,31 +70,39 @@ function writeJson(write: (text: string) => void, value: unknown): void {
 function parseCost(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   if (!/^(0|[1-9][0-9]*)$/u.test(value)) {
-    throw new CliUsageError('--cost-micros must be a non-negative integer');
+    throw new CliUsageError("--cost-micros must be a non-negative integer");
   }
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed)) {
-    throw new CliUsageError('--cost-micros exceeds the safe integer range');
+    throw new CliUsageError("--cost-micros exceeds the safe integer range");
   }
   return parsed;
 }
 
-async function runStatus(flags: Map<string, string>, io: CliIo): Promise<number> {
-  rejectUnknown(flags, ['--ledger']);
+async function runStatus(
+  flags: Map<string, string>,
+  io: CliIo,
+): Promise<number> {
+  rejectUnknown(flags, ["--ledger"]);
   const ledger = new PaidCallLedger({
-    store: new FileLedgerStore({ directory: requireFlag(flags, '--ledger') }),
+    store: new FileLedgerStore({ directory: requireFlag(flags, "--ledger") }),
   });
   writeJson(io.stdout, PaidCallLedger.toJsonStatus(await ledger.status()));
   return 0;
 }
 
-async function runVerify(flags: Map<string, string>, io: CliIo): Promise<number> {
-  rejectUnknown(flags, ['--ledger']);
-  const store = new FileLedgerStore({ directory: requireFlag(flags, '--ledger') });
+async function runVerify(
+  flags: Map<string, string>,
+  io: CliIo,
+): Promise<number> {
+  rejectUnknown(flags, ["--ledger"]);
+  const store = new FileLedgerStore({
+    directory: requireFlag(flags, "--ledger"),
+  });
   const result = await store.verify();
   if (!result.ok) {
     writeJson(io.stderr, {
-      code: 'INTEGRITY_ERROR',
+      code: "INTEGRITY_ERROR",
       line: result.line,
       message: result.message,
     });
@@ -100,12 +112,18 @@ async function runVerify(flags: Map<string, string>, io: CliIo): Promise<number>
   return 0;
 }
 
-async function runExpire(flags: Map<string, string>, io: CliIo): Promise<number> {
-  rejectUnknown(flags, ['--ledger', '--now']);
-  const nowRaw = flags.get('--now');
-  const now = nowRaw === undefined ? undefined : z.iso.datetime({ offset: true }).parse(nowRaw);
+async function runExpire(
+  flags: Map<string, string>,
+  io: CliIo,
+): Promise<number> {
+  rejectUnknown(flags, ["--ledger", "--now"]);
+  const nowRaw = flags.get("--now");
+  const now =
+    nowRaw === undefined
+      ? undefined
+      : z.iso.datetime({ offset: true }).parse(nowRaw);
   const ledger = new PaidCallLedger({
-    store: new FileLedgerStore({ directory: requireFlag(flags, '--ledger') }),
+    store: new FileLedgerStore({ directory: requireFlag(flags, "--ledger") }),
     ...(now === undefined ? {} : { clock: () => new Date(now) }),
   });
   writeJson(io.stdout, { expiredAttemptIds: await ledger.expire() });
@@ -117,78 +135,84 @@ async function runReconcile(
   io: CliIo,
 ): Promise<number> {
   const allowed = [
-    '--ledger',
-    '--attempt-id',
-    '--outcome',
-    '--actor',
-    '--rationale',
-    '--evidence-kind',
-    '--evidence-reference',
-    '--evidence-digest',
-    '--cost-micros',
+    "--ledger",
+    "--attempt-id",
+    "--outcome",
+    "--actor",
+    "--rationale",
+    "--evidence-kind",
+    "--evidence-reference",
+    "--evidence-digest",
+    "--cost-micros",
   ];
   rejectUnknown(flags, allowed);
-  const directory = requireFlag(flags, '--ledger');
-  const attemptId = requireFlag(flags, '--attempt-id');
+  const directory = requireFlag(flags, "--ledger");
+  const attemptId = requireFlag(flags, "--attempt-id");
   const outcome = z
-    .enum(['settled_measured', 'settled_assumed', 'not_sent'])
-    .parse(requireFlag(flags, '--outcome'));
+    .enum(["settled_measured", "settled_assumed", "not_sent"])
+    .parse(requireFlag(flags, "--outcome"));
   const evidenceKind = z
     .enum([
-      'provider_response',
-      'late_response',
-      'provider_lookup',
-      'aggregate_usage',
-      'operator_attestation',
-      'transport_log',
+      "provider_response",
+      "late_response",
+      "provider_lookup",
+      "aggregate_usage",
+      "operator_attestation",
+      "transport_log",
     ])
-    .parse(requireFlag(flags, '--evidence-kind'));
-  const actor = requireFlag(flags, '--actor');
-  const rationale = requireFlag(flags, '--rationale');
-  const reference = requireFlag(flags, '--evidence-reference');
+    .parse(requireFlag(flags, "--evidence-kind"));
+  const actor = requireFlag(flags, "--actor");
+  const rationale = requireFlag(flags, "--rationale");
+  const reference = requireFlag(flags, "--evidence-reference");
   const digest = z
     .string()
     .regex(/^[a-f0-9]{64}$/u)
-    .parse(requireFlag(flags, '--evidence-digest'));
-  const requestedCost = parseCost(flags.get('--cost-micros'));
+    .parse(requireFlag(flags, "--evidence-digest"));
+  const requestedCost = parseCost(flags.get("--cost-micros"));
 
-  const ledger = new PaidCallLedger({ store: new FileLedgerStore({ directory }) });
+  const ledger = new PaidCallLedger({
+    store: new FileLedgerStore({ directory }),
+  });
   const attempt = (await ledger.status()).attempts.get(attemptId);
   if (attempt === undefined) {
-    throw new LedgerError('NOT_FOUND', 'Attempt was not found', { attemptId });
+    throw new LedgerError("NOT_FOUND", "Attempt was not found", { attemptId });
   }
   const costMicros =
-    outcome === 'not_sent'
+    outcome === "not_sent"
       ? 0
-      : outcome === 'settled_assumed'
+      : outcome === "settled_assumed"
         ? (requestedCost ?? attempt.estimatedCostMicros)
         : requestedCost;
   if (costMicros === undefined) {
-    throw new CliUsageError('--cost-micros is required for settled_measured');
+    throw new CliUsageError("--cost-micros is required for settled_measured");
   }
   const evidenceId = await ledger.recordEvidence({
     attemptId,
     kind: evidenceKind,
-    ...(evidenceKind === 'aggregate_usage' ? {} : { provider: attempt.provider }),
-    ...(outcome === 'settled_measured' ? { measuredCostMicros: costMicros } : {}),
+    ...(evidenceKind === "aggregate_usage"
+      ? {}
+      : { provider: attempt.provider }),
+    ...(outcome === "settled_measured"
+      ? { measuredCostMicros: costMicros }
+      : {}),
     reference,
     digest,
     recordedBy: actor,
   });
   const decision =
-    outcome === 'settled_measured'
+    outcome === "settled_measured"
       ? {
           outcome,
-          decidedBy: 'operator' as const,
+          decidedBy: "operator" as const,
           actor,
           rationale,
           evidenceIds: [evidenceId],
           costMicros,
         }
-      : outcome === 'settled_assumed'
+      : outcome === "settled_assumed"
         ? {
             outcome,
-            decidedBy: 'operator' as const,
+            decidedBy: "operator" as const,
             actor,
             rationale,
             evidenceIds: [evidenceId],
@@ -196,7 +220,7 @@ async function runReconcile(
           }
         : {
             outcome,
-            decidedBy: 'operator' as const,
+            decidedBy: "operator" as const,
             actor,
             rationale,
             evidenceIds: [evidenceId],
@@ -220,7 +244,7 @@ export async function runCli(
     stderr: (text) => process.stderr.write(text),
   },
 ): Promise<number> {
-  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
     io.stdout(HELP);
     return 0;
   }
@@ -228,21 +252,21 @@ export async function runCli(
   try {
     const flags = parseFlags(flagArgs);
     switch (command) {
-      case 'status':
+      case "status":
         return await runStatus(flags, io);
-      case 'verify':
+      case "verify":
         return await runVerify(flags, io);
-      case 'expire':
+      case "expire":
         return await runExpire(flags, io);
-      case 'reconcile':
+      case "reconcile":
         return await runReconcile(flags, io);
       default:
-        throw new CliUsageError(`Unknown command ${command ?? ''}`);
+        throw new CliUsageError(`Unknown command ${command ?? ""}`);
     }
   } catch (error) {
     if (error instanceof CliUsageError || error instanceof ZodError) {
       writeJson(io.stderr, {
-        code: 'CLI_USAGE',
+        code: "CLI_USAGE",
         message: error.message,
       });
       return 2;
@@ -253,10 +277,10 @@ export async function runCli(
         message: error.message,
         context: error.context,
       });
-      return error.code === 'INTEGRITY_ERROR' ? 3 : 1;
+      return error.code === "INTEGRITY_ERROR" ? 3 : 1;
     }
     writeJson(io.stderr, {
-      code: 'UNEXPECTED_ERROR',
+      code: "UNEXPECTED_ERROR",
       message: error instanceof Error ? error.message : String(error),
     });
     return 1;

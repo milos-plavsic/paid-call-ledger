@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from "zod";
 
 const identifierSchema = z.string().min(1).max(256);
 const timestampSchema = z.iso.datetime({ offset: true });
@@ -34,7 +34,12 @@ export type Policy = z.infer<typeof policySchema>;
 export const callReservedPayloadSchema = z
   .object({
     attemptId: identifierSchema,
-    attemptNumber: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(1),
+    attemptNumber: z
+      .number()
+      .int()
+      .positive()
+      .max(Number.MAX_SAFE_INTEGER)
+      .default(1),
     logicalKey: identifierSchema,
     runId: identifierSchema,
     estimatedCostMicros: moneyMicrosSchema,
@@ -45,15 +50,15 @@ export const callReservedPayloadSchema = z
   })
   .strict();
 
-export const resolutionDecisionSchema = z.discriminatedUnion('outcome', [
+export const resolutionDecisionSchema = z.discriminatedUnion("outcome", [
   z
     .object({
-      outcome: z.literal('settled_measured'),
+      outcome: z.literal("settled_measured"),
       decidedBy: z.enum([
-        'provider_response',
-        'late_response',
-        'provider_lookup',
-        'operator',
+        "provider_response",
+        "late_response",
+        "provider_lookup",
+        "operator",
       ]),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
@@ -63,8 +68,8 @@ export const resolutionDecisionSchema = z.discriminatedUnion('outcome', [
     .strict(),
   z
     .object({
-      outcome: z.literal('settled_assumed'),
-      decidedBy: z.literal('operator'),
+      outcome: z.literal("settled_assumed"),
+      decidedBy: z.literal("operator"),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
       evidenceIds: z.array(identifierSchema).min(1),
@@ -73,8 +78,8 @@ export const resolutionDecisionSchema = z.discriminatedUnion('outcome', [
     .strict(),
   z
     .object({
-      outcome: z.literal('not_sent'),
-      decidedBy: z.enum(['provider_response', 'provider_lookup', 'operator']),
+      outcome: z.literal("not_sent"),
+      decidedBy: z.enum(["provider_response", "provider_lookup", "operator"]),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
       evidenceIds: z.array(identifierSchema).min(1),
@@ -98,7 +103,12 @@ const basePayloads = {
   call_inconclusive: z
     .object({
       attemptId: identifierSchema,
-      reason: z.enum(['timeout', 'transport_error', 'process_handover', 'unknown']),
+      reason: z.enum([
+        "timeout",
+        "transport_error",
+        "process_handover",
+        "unknown",
+      ]),
     })
     .strict(),
   evidence_recorded: z
@@ -106,12 +116,12 @@ const basePayloads = {
       evidenceId: identifierSchema,
       attemptId: identifierSchema.optional(),
       kind: z.enum([
-        'provider_response',
-        'late_response',
-        'provider_lookup',
-        'aggregate_usage',
-        'operator_attestation',
-        'transport_log',
+        "provider_response",
+        "late_response",
+        "provider_lookup",
+        "aggregate_usage",
+        "operator_attestation",
+        "transport_log",
       ]),
       provider: providerIdentitySchema.optional(),
       windowStart: timestampSchema.optional(),
@@ -162,17 +172,17 @@ function eventVariant<T extends EventType>(type: T) {
     .strict();
 }
 
-export const unhashedLedgerEventSchema = z.discriminatedUnion('type', [
-  eventVariant('ledger_initialized'),
-  eventVariant('policy_configured'),
-  eventVariant('call_reserved'),
-  eventVariant('call_dispatched'),
-  eventVariant('call_inconclusive'),
-  eventVariant('evidence_recorded'),
-  eventVariant('call_resolved'),
-  eventVariant('retry_authorized'),
-  eventVariant('reservation_expired'),
-  eventVariant('storage_recovered'),
+export const unhashedLedgerEventSchema = z.discriminatedUnion("type", [
+  eventVariant("ledger_initialized"),
+  eventVariant("policy_configured"),
+  eventVariant("call_reserved"),
+  eventVariant("call_dispatched"),
+  eventVariant("call_inconclusive"),
+  eventVariant("evidence_recorded"),
+  eventVariant("call_resolved"),
+  eventVariant("retry_authorized"),
+  eventVariant("reservation_expired"),
+  eventVariant("storage_recovered"),
 ]);
 
 export type UnhashedLedgerEvent = z.infer<typeof unhashedLedgerEventSchema>;
@@ -190,7 +200,7 @@ export type LedgerEvent = UnhashedLedgerEvent & {
 };
 
 export const ledgerEventSchema = z.discriminatedUnion(
-  'type',
+  "type",
   ledgerEventVariants as [
     (typeof ledgerEventVariants)[number],
     (typeof ledgerEventVariants)[number],

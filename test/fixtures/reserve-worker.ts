@@ -1,8 +1,8 @@
-import { access } from 'node:fs/promises';
+import { access } from "node:fs/promises";
 
-import { LedgerError } from '../../src/domain/errors.js';
-import { PaidCallLedger } from '../../src/ledger.js';
-import { FileLedgerStore } from '../../src/store/file-store.js';
+import { LedgerError } from "../../src/domain/errors.js";
+import { PaidCallLedger } from "../../src/ledger.js";
+import { FileLedgerStore } from "../../src/store/file-store.js";
 
 const [directory, gate, suffix] = process.argv.slice(2);
 if (directory === undefined || gate === undefined || suffix === undefined) {
@@ -28,11 +28,11 @@ if (directory === undefined || gate === undefined || suffix === undefined) {
       runId: `run-${suffix}`,
       estimatedCostMicros: 80,
       provider: {
-        providerId: 'simulated',
-        accountScope: 'tenant-a',
+        providerId: "simulated",
+        accountScope: "tenant-a",
         lookupKey: `lookup-${suffix}`,
       },
-      policy: { mode: 'latest' },
+      policy: { mode: "latest" },
     });
     process.stdout.write(JSON.stringify({ ok: true }));
   } catch (error) {

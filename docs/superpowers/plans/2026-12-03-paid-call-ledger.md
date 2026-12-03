@@ -50,11 +50,13 @@
 ### Task 1: Package foundation, schemas, hashing, and replay
 
 **Files:**
+
 - Create: `package.json`, `package-lock.json`, `tsconfig.json`, `vitest.config.ts`, `.gitignore`, `.editorconfig`
 - Create: `src/domain/schema.ts`, `src/domain/errors.ts`, `src/domain/hash.ts`, `src/domain/replay.ts`, `src/index.ts`
 - Test: `test/schema.test.ts`, `test/replay.test.ts`
 
 **Interfaces:**
+
 - Produces: `LedgerEvent`, `UnhashedLedgerEvent`, `LedgerState`, `LedgerError`, `hashEvent(event, previousHash)`, `replayEvents(events)`.
 - Event types include `ledger_initialized`, `policy_configured`, `call_reserved`, `call_dispatched`, `call_inconclusive`, `evidence_recorded`, `call_resolved`, `retry_authorized`, `reservation_expired`, and `storage_recovered`.
 
@@ -70,10 +72,12 @@
 ### Task 2: File lock, durable append, recovery, and verification
 
 **Files:**
+
 - Create: `src/store/types.ts`, `src/store/file-lock.ts`, `src/store/file-store.ts`
 - Test: `test/file-lock.test.ts`, `test/file-store.test.ts`, `test/fixtures/store-crash-worker.ts`
 
 **Interfaces:**
+
 - Produces: `LedgerStore.transact<T>(fn: (tx: LedgerTransaction) => Promise<T>): Promise<T>`, `LedgerTransaction.state`, `LedgerTransaction.append(events): Promise<void>`, `LedgerStore.read()`, `LedgerStore.verify()`.
 - Produces: `FileLedgerStore({ directory, clock?, lockOptions?, faultInjector? })`; fault injection is test-only constructor plumbing, not a public export.
 
@@ -90,10 +94,12 @@
 ### Task 3: Policies, cap accounting, reservation, idempotency, and expiry
 
 **Files:**
+
 - Create: `src/ledger.ts`
 - Test: `test/ledger.test.ts`, `test/parallel-cap.test.ts`, `test/fixtures/reserve-worker.ts`
 
 **Interfaces:**
+
 - Produces: `PaidCallLedger.initialize(config)`, `configurePolicy(input)`, `reserve(input)`, `markDispatched(input)`, `markInconclusive(input)`, `expire()`, `status()`, `verify()`.
 - `reserve` requires `logicalKey`, `runId`, `estimatedCostMicros`, provider identity, and `{mode:'exact', revision}|{mode:'latest'}`.
 - `status` returns typed `bigint` totals; `toJsonStatus` returns decimal strings.
@@ -110,10 +116,12 @@
 ### Task 4: Execution, late settlement, evidence, and reconciliation
 
 **Files:**
+
 - Create: `src/reconciler.ts`, `src/executor.ts`, `src/simulator.ts`
 - Test: `test/executor.test.ts`, `test/reconciliation.test.ts`, `test/crash-reconcile.test.ts`, `test/fixtures/crash-after-dispatch-worker.ts`
 
 **Interfaces:**
+
 - Produces: `ProviderAdapter` with durable `providerId`, `accountScope`, `lookupKeyFor(attempt)`, and `call(input)`; `LookupCapableAdapter` optionally adds `lookup(input)`.
 - Produces: `executePaidCall({ ledger, adapter, request, estimate, timeoutMs, policy, clock? })`.
 - Produces ledger methods `recordEvidence`, `resolve`, `reconcileWith`, and `authorizeAndReserveRetry`.
@@ -131,11 +139,13 @@
 ### Task 5: CLI and package surface
 
 **Files:**
+
 - Create: `src/cli.ts`
 - Modify: `src/index.ts`, `package.json`
 - Test: `test/cli.test.ts`, `test/public-api.test.ts`
 
 **Interfaces:**
+
 - CLI: `paid-call-ledger status --ledger <dir>`, `verify`, `expire`, and evidence-backed `reconcile` variants.
 - Public exports contain supported types/classes only; internal file primitives remain unexported.
 
@@ -149,10 +159,12 @@
 ### Task 6: Acceptance suite, documentation, and CI
 
 **Files:**
+
 - Create: `test/acceptance.test.ts`, `README.md`, `docs/design-decisions.md`, `LICENSE`, `.github/workflows/ci.yml`
 - Modify: `package.json`
 
 **Interfaces:**
+
 - Produces complete user/operator documentation and Linux/Windows CI quality gates.
 
 - [ ] Add one acceptance test per requested scenario, named after the six user-visible guarantees, running shared lookup/no-lookup cases where applicable.
@@ -166,9 +178,11 @@
 ### Task 7: Independent review and release readiness
 
 **Files:**
+
 - Modify: any files required by verified review findings
 
 **Interfaces:**
+
 - Produces a clean, reviewed branch and public GitHub repository named `paid-call-ledger`.
 
 - [ ] Run `git diff --check`, full checks, build, package dry-run, and tests repeatedly enough to catch timing flakes.

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdir,
   open,
@@ -6,25 +6,25 @@ import {
   rename,
   stat,
   writeFile,
-} from 'node:fs/promises';
-import { join } from 'node:path';
+} from "node:fs/promises";
+import { join } from "node:path";
 
-import { z } from 'zod';
+import { z } from "zod";
 
-import { LedgerError } from '../domain/errors.js';
-import { GENESIS_HASH, hashEvent } from '../domain/hash.js';
-import { replayEvents, type LedgerState } from '../domain/replay.js';
+import { LedgerError } from "../domain/errors.js";
+import { GENESIS_HASH, hashEvent } from "../domain/hash.js";
+import { replayEvents, type LedgerState } from "../domain/replay.js";
 import {
   ledgerEventSchema,
   type LedgerEvent,
   type UnhashedLedgerEvent,
-} from '../domain/schema.js';
-import { acquireFileLock, type FileLockOptions } from './file-lock.js';
+} from "../domain/schema.js";
+import { acquireFileLock } from "./file-lock.js";
 import type {
   LedgerStore,
   LedgerTransaction,
   VerificationResult,
-} from './types.js';
+} from "./types.js";
 
 const checkpointSchema = z
   .object({
@@ -37,15 +37,22 @@ const checkpointSchema = z
 type Checkpoint = z.infer<typeof checkpointSchema>;
 
 export type FileStoreFaultStage =
-  | 'after_log_write'
-  | 'after_log_sync'
-  | 'after_checkpoint_temp_sync'
-  | 'after_checkpoint_rename';
+  | "after_log_write"
+  | "after_log_sync"
+  | "after_checkpoint_temp_sync"
+  | "after_checkpoint_rename";
+
+export interface FileLedgerLockOptions {
+  readonly timeoutMs?: number;
+  readonly staleMs?: number;
+  readonly retryMinMs?: number;
+  readonly retryMaxMs?: number;
+}
 
 export interface FileLedgerStoreOptions {
   readonly directory: string;
   readonly clock?: () => Date;
-  readonly lockOptions?: Omit<FileLockOptions, 'directory'>;
+  readonly lockOptions?: FileLedgerLockOptions;
   /** @internal Test-only crash-boundary injection. */
   readonly faultInjector?: (stage: FileStoreFaultStage) => void | Promise<void>;
 }
@@ -68,7 +75,7 @@ async function exists(path: string): Promise<boolean> {
     await stat(path);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
 }
@@ -76,11 +83,14 @@ async function exists(path: string): Promise<boolean> {
 async function syncDirectory(path: string): Promise<void> {
   let handle;
   try {
-    handle = await open(path, 'r');
+    handle = await open(path, "r");
     await handle.sync();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) {
+    if (
+      process.platform !== "win32" ||
+      (code !== "EPERM" && code !== "EACCES")
+    ) {
       throw error;
     }
   } finally {
@@ -96,15 +106,19 @@ function checkpointFor(state: LedgerState): Checkpoint {
   };
 }
 
-function parseCompleteLines(buffer: Buffer, checkpointSequence: number): ParsedLog {
+function parseCompleteLines(
+  buffer: Buffer,
+  checkpointSequence: number,
+): ParsedLog {
   const newline = 0x0a;
   const offsets: number[] = [];
   for (let index = 0; index < buffer.length; index += 1) {
     if (buffer[index] === newline) offsets.push(index + 1);
   }
   const completeByteLength = offsets.at(-1) ?? 0;
-  const complete = buffer.subarray(0, completeByteLength).toString('utf8');
-  const lineTexts = complete.length === 0 ? [] : complete.slice(0, -1).split('\n');
+  const complete = buffer.subarray(0, completeByteLength).toString("utf8");
+  const lineTexts =
+    complete.length === 0 ? [] : complete.slice(0, -1).split("\n");
   const events: LedgerEvent[] = [];
   for (const [index, line] of lineTexts.entries()) {
     let json: unknown;
@@ -112,7 +126,7 @@ function parseCompleteLines(buffer: Buffer, checkpointSequence: number): ParsedL
       json = JSON.parse(line);
     } catch (error) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
+        "INTEGRITY_ERROR",
         `Line ${index + 1} is not valid JSON`,
         { line: index + 1 },
         { cause: error },
@@ -121,7 +135,7 @@ function parseCompleteLines(buffer: Buffer, checkpointSequence: number): ParsedL
     const parsed = ledgerEventSchema.safeParse(json);
     if (!parsed.success) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
+        "INTEGRITY_ERROR",
         `Line ${index + 1} does not match the event schema`,
         { line: index + 1, issues: parsed.error.issues },
       );
@@ -144,15 +158,14 @@ export class FileLedgerStore implements LedgerStore {
   readonly #logPath: string;
   readonly #checkpointPath: string;
   readonly #clock: () => Date;
-  readonly #lockOptions: Omit<FileLockOptions, 'directory'>;
+  readonly #lockOptions: FileLedgerLockOptions;
   readonly #faultInjector:
-    | ((stage: FileStoreFaultStage) => void | Promise<void>)
-    | undefined;
+    ((stage: FileStoreFaultStage) => void | Promise<void>) | undefined;
 
   public constructor(options: FileLedgerStoreOptions) {
     this.#directory = options.directory;
-    this.#logPath = join(options.directory, 'ledger.jsonl');
-    this.#checkpointPath = join(options.directory, 'head.json');
+    this.#logPath = join(options.directory, "ledger.jsonl");
+    this.#checkpointPath = join(options.directory, "head.json");
     this.#clock = options.clock ?? (() => new Date());
     this.#lockOptions = options.lockOptions ?? {};
     this.#faultInjector = options.faultInjector;
@@ -161,11 +174,11 @@ export class FileLedgerStore implements LedgerStore {
   async #readCheckpoint(): Promise<Checkpoint> {
     let raw: string;
     try {
-      raw = await readFile(this.#checkpointPath, 'utf8');
+      raw = await readFile(this.#checkpointPath, "utf8");
     } catch (error) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
-        'The trusted head checkpoint is missing or unreadable',
+        "INTEGRITY_ERROR",
+        "The trusted head checkpoint is missing or unreadable",
         { line: 1 },
         { cause: error },
       );
@@ -175,8 +188,8 @@ export class FileLedgerStore implements LedgerStore {
       json = JSON.parse(raw);
     } catch (error) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
-        'The trusted head checkpoint is not valid JSON',
+        "INTEGRITY_ERROR",
+        "The trusted head checkpoint is not valid JSON",
         { line: 1 },
         { cause: error },
       );
@@ -184,30 +197,33 @@ export class FileLedgerStore implements LedgerStore {
     const parsed = checkpointSchema.safeParse(json);
     if (!parsed.success) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
-        'The trusted head checkpoint has an invalid schema',
+        "INTEGRITY_ERROR",
+        "The trusted head checkpoint has an invalid schema",
         { line: 1, issues: parsed.error.issues },
       );
     }
     return parsed.data;
   }
 
-  async #writeCheckpoint(checkpoint: Checkpoint, injectFaults: boolean): Promise<void> {
+  async #writeCheckpoint(
+    checkpoint: Checkpoint,
+    injectFaults: boolean,
+  ): Promise<void> {
     const temporary = join(
       this.#directory,
       `.head.json.tmp-${process.pid}-${randomUUID()}`,
     );
-    const handle = await open(temporary, 'wx', 0o600);
+    const handle = await open(temporary, "wx", 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(checkpoint)}\n`, 'utf8');
+      await handle.writeFile(`${JSON.stringify(checkpoint)}\n`, "utf8");
       await handle.sync();
     } finally {
       await handle.close();
     }
-    if (injectFaults) await this.#faultInjector?.('after_checkpoint_temp_sync');
+    if (injectFaults) await this.#faultInjector?.("after_checkpoint_temp_sync");
     await rename(temporary, this.#checkpointPath);
     await syncDirectory(this.#directory);
-    if (injectFaults) await this.#faultInjector?.('after_checkpoint_rename');
+    if (injectFaults) await this.#faultInjector?.("after_checkpoint_rename");
   }
 
   async #ensureGenesis(): Promise<void> {
@@ -215,7 +231,7 @@ export class FileLedgerStore implements LedgerStore {
     const logExists = await exists(this.#logPath);
     const checkpointExists = await exists(this.#checkpointPath);
     if (!logExists && !checkpointExists) {
-      const log = await open(this.#logPath, 'wx', 0o600);
+      const log = await open(this.#logPath, "wx", 0o600);
       try {
         await log.sync();
       } finally {
@@ -231,12 +247,12 @@ export class FileLedgerStore implements LedgerStore {
       const checkpoint = await this.#readCheckpoint();
       if (checkpoint.sequence !== 0 || checkpoint.headHash !== GENESIS_HASH) {
         throw new LedgerError(
-          'INTEGRITY_ERROR',
-          'The event log is missing before the trusted checkpoint',
+          "INTEGRITY_ERROR",
+          "The event log is missing before the trusted checkpoint",
           { line: 1 },
         );
       }
-      const log = await open(this.#logPath, 'wx', 0o600);
+      const log = await open(this.#logPath, "wx", 0o600);
       await log.close();
       return;
     }
@@ -250,8 +266,8 @@ export class FileLedgerStore implements LedgerStore {
         return;
       }
       throw new LedgerError(
-        'INTEGRITY_ERROR',
-        'A nonempty event log has no trusted head checkpoint',
+        "INTEGRITY_ERROR",
+        "A nonempty event log has no trusted head checkpoint",
         { line: 1 },
       );
     }
@@ -260,7 +276,7 @@ export class FileLedgerStore implements LedgerStore {
   #validateCheckpoint(parsed: ParsedLog, checkpoint: Checkpoint): void {
     if (checkpoint.sequence > parsed.events.length) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
+        "INTEGRITY_ERROR",
         `Trusted line ${checkpoint.sequence} is missing from the event log`,
         { line: parsed.events.length + 1 },
       );
@@ -271,7 +287,7 @@ export class FileLedgerStore implements LedgerStore {
         : parsed.events[checkpoint.sequence - 1]?.hash;
     if (anchoredHash !== checkpoint.headHash) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
+        "INTEGRITY_ERROR",
         `Line ${Math.max(1, checkpoint.sequence)} diverges from the trusted checkpoint`,
         { line: Math.max(1, checkpoint.sequence) },
       );
@@ -280,18 +296,18 @@ export class FileLedgerStore implements LedgerStore {
 
   async #appendHashed(events: readonly LedgerEvent[]): Promise<void> {
     if (events.length === 0) return;
-    const handle = await open(this.#logPath, 'a', 0o600);
+    const handle = await open(this.#logPath, "a", 0o600);
     try {
       await handle.writeFile(
-        events.map((event) => `${JSON.stringify(event)}\n`).join(''),
-        'utf8',
+        events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+        "utf8",
       );
-      await this.#faultInjector?.('after_log_write');
+      await this.#faultInjector?.("after_log_write");
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await this.#faultInjector?.('after_log_sync');
+    await this.#faultInjector?.("after_log_sync");
   }
 
   async #recoverPartial(
@@ -301,17 +317,17 @@ export class FileLedgerStore implements LedgerStore {
   ): Promise<LoadedLedger> {
     if (parsed.checkpointByteLength < 0) {
       throw new LedgerError(
-        'INTEGRITY_ERROR',
-        'The partial log does not contain the trusted checkpoint prefix',
+        "INTEGRITY_ERROR",
+        "The partial log does not contain the trusted checkpoint prefix",
         { line: Math.max(1, checkpoint.sequence) },
       );
     }
     const discarded = buffer.subarray(parsed.checkpointByteLength);
-    const quarantineDirectory = join(this.#directory, 'quarantine');
+    const quarantineDirectory = join(this.#directory, "quarantine");
     await mkdir(quarantineDirectory, { recursive: true });
     const quarantineFile = `partial-${Date.now()}-${randomUUID()}.bin`;
     const quarantinePath = join(quarantineDirectory, quarantineFile);
-    const quarantine = await open(quarantinePath, 'wx', 0o600);
+    const quarantine = await open(quarantinePath, "wx", 0o600);
     try {
       await quarantine.writeFile(discarded);
       await quarantine.sync();
@@ -319,7 +335,7 @@ export class FileLedgerStore implements LedgerStore {
       await quarantine.close();
     }
 
-    const log = await open(this.#logPath, 'r+');
+    const log = await open(this.#logPath, "r+");
     try {
       await log.truncate(parsed.checkpointByteLength);
       await log.sync();
@@ -334,11 +350,11 @@ export class FileLedgerStore implements LedgerStore {
         schemaVersion: 1,
         sequence: keptState.eventCount + 1,
         eventId: `evt_recovery_${randomUUID()}`,
-        type: 'storage_recovered',
+        type: "storage_recovered",
         recordedAt: this.#clock().toISOString(),
         payload: {
           discardedBytes: discarded.length,
-          discardedDigest: createHash('sha256').update(discarded).digest('hex'),
+          discardedDigest: createHash("sha256").update(discarded).digest("hex"),
           quarantineFile,
         },
       },
@@ -416,10 +432,15 @@ export class FileLedgerStore implements LedgerStore {
       const logExists = await exists(this.#logPath);
       const checkpointExists = await exists(this.#checkpointPath);
       if (!logExists && !checkpointExists) {
-        return { ok: true, lineCount: 0, headHash: GENESIS_HASH, checkpointLag: 0 };
+        return {
+          ok: true,
+          lineCount: 0,
+          headHash: GENESIS_HASH,
+          checkpointLag: 0,
+        };
       }
       if (!logExists) {
-        return { ok: false, line: 1, message: 'The event log is missing' };
+        return { ok: false, line: 1, message: "The event log is missing" };
       }
       const buffer = await readFile(this.#logPath);
       if (!checkpointExists) {
@@ -428,8 +449,8 @@ export class FileLedgerStore implements LedgerStore {
           line: 1,
           message:
             buffer.length === 0
-              ? 'The genesis checkpoint is missing'
-              : 'A nonempty event log has no trusted head checkpoint',
+              ? "The genesis checkpoint is missing"
+              : "A nonempty event log has no trusted head checkpoint",
         };
       }
       const checkpoint = await this.#readCheckpoint();
@@ -449,11 +470,13 @@ export class FileLedgerStore implements LedgerStore {
         checkpointLag: parsed.state.eventCount - checkpoint.sequence,
       };
     } catch (error) {
-      if (error instanceof LedgerError && error.code === 'INTEGRITY_ERROR') {
+      if (error instanceof LedgerError && error.code === "INTEGRITY_ERROR") {
         return {
           ok: false,
           line:
-            typeof error.context['line'] === 'number' ? error.context['line'] : 1,
+            typeof error.context["line"] === "number"
+              ? error.context["line"]
+              : 1,
           message: error.message,
         };
       }

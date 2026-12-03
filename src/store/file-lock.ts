@@ -1,18 +1,11 @@
-import { randomUUID } from 'node:crypto';
-import {
-  mkdir,
-  open,
-  readFile,
-  rename,
-  rm,
-  stat,
-} from 'node:fs/promises';
-import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 
-import { z } from 'zod';
+import { z } from "zod";
 
-import { LedgerError } from '../domain/errors.js';
+import { LedgerError } from "../domain/errors.js";
 
 const ownerSchema = z
   .object({
@@ -46,8 +39,8 @@ function defaultIsProcessAlive(pid: number): boolean | undefined {
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH') return false;
-    if (code === 'EPERM') return true;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
     return undefined;
   }
 }
@@ -57,7 +50,7 @@ async function pathExists(path: string): Promise<boolean> {
     await stat(path);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
 }
@@ -65,11 +58,14 @@ async function pathExists(path: string): Promise<boolean> {
 async function syncDirectory(path: string): Promise<void> {
   let handle;
   try {
-    handle = await open(path, 'r');
+    handle = await open(path, "r");
     await handle.sync();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) {
+    if (
+      process.platform !== "win32" ||
+      (code !== "EPERM" && code !== "EACCES")
+    ) {
       throw error;
     }
   } finally {
@@ -79,9 +75,9 @@ async function syncDirectory(path: string): Promise<void> {
 
 async function writeOwner(staging: string, owner: LockOwner): Promise<void> {
   await mkdir(staging);
-  const ownerHandle = await open(join(staging, 'owner.json'), 'wx', 0o600);
+  const ownerHandle = await open(join(staging, "owner.json"), "wx", 0o600);
   try {
-    await ownerHandle.writeFile(`${JSON.stringify(owner)}\n`, 'utf8');
+    await ownerHandle.writeFile(`${JSON.stringify(owner)}\n`, "utf8");
     await ownerHandle.sync();
   } finally {
     await ownerHandle.close();
@@ -92,11 +88,11 @@ async function writeOwner(staging: string, owner: LockOwner): Promise<void> {
 async function readOwner(canonical: string): Promise<LockOwner> {
   let raw: string;
   try {
-    raw = await readFile(join(canonical, 'owner.json'), 'utf8');
+    raw = await readFile(join(canonical, "owner.json"), "utf8");
   } catch (error) {
     throw new LedgerError(
-      'LOCK_CORRUPT',
-      'The canonical lock has unreadable owner metadata',
+      "LOCK_CORRUPT",
+      "The canonical lock has unreadable owner metadata",
       { canonical },
       { cause: error },
     );
@@ -106,8 +102,8 @@ async function readOwner(canonical: string): Promise<LockOwner> {
     json = JSON.parse(raw);
   } catch (error) {
     throw new LedgerError(
-      'LOCK_CORRUPT',
-      'The canonical lock owner metadata is not valid JSON',
+      "LOCK_CORRUPT",
+      "The canonical lock owner metadata is not valid JSON",
       { canonical },
       { cause: error },
     );
@@ -115,21 +111,23 @@ async function readOwner(canonical: string): Promise<LockOwner> {
   const parsed = ownerSchema.safeParse(json);
   if (!parsed.success) {
     throw new LedgerError(
-      'LOCK_CORRUPT',
-      'The canonical lock owner metadata has an invalid schema',
+      "LOCK_CORRUPT",
+      "The canonical lock owner metadata has an invalid schema",
       { canonical, issues: parsed.error.issues },
     );
   }
   return parsed.data;
 }
 
-async function readContendedOwner(canonical: string): Promise<LockOwner | undefined> {
+async function readContendedOwner(
+  canonical: string,
+): Promise<LockOwner | undefined> {
   try {
     return await readOwner(canonical);
   } catch (error) {
     if (
       !(error instanceof LedgerError) ||
-      (error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
+      (error.cause as NodeJS.ErrnoException | undefined)?.code !== "ENOENT"
     ) {
       throw error;
     }
@@ -166,10 +164,10 @@ async function tryReap(
   try {
     await mkdir(reaper);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       throw new LedgerError(
-        'LOCK_CORRUPT',
-        'An abandoned token-specific reaper marker blocks safe recovery',
+        "LOCK_CORRUPT",
+        "An abandoned token-specific reaper marker blocks safe recovery",
         { reaper, token: observed.token },
       );
     }
@@ -179,7 +177,10 @@ async function tryReap(
   try {
     const current = await readOwner(canonical);
     if (current.token !== observed.token) return false;
-    if (now() - current.acquiredAtMs < staleMs || isProcessAlive(current.pid) !== false) {
+    if (
+      now() - current.acquiredAtMs < staleMs ||
+      isProcessAlive(current.pid) !== false
+    ) {
       return false;
     }
     const tombstone = join(
@@ -189,14 +190,14 @@ async function tryReap(
     try {
       await rename(canonical, tombstone);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
     const moved = await readOwner(tombstone);
     if (moved.token !== current.token) {
       throw new LedgerError(
-        'LOCK_CORRUPT',
-        'Lock ownership changed during stale recovery',
+        "LOCK_CORRUPT",
+        "Lock ownership changed during stale recovery",
         { expectedToken: current.token, actualToken: moved.token },
       );
     }
@@ -215,15 +216,23 @@ export async function acquireFileLock(
   const staleMs = options.staleMs ?? 30_000;
   const retryMinMs = options.retryMinMs ?? 5;
   const retryMaxMs = options.retryMaxMs ?? 25;
-  if (timeoutMs < 0 || staleMs < 0 || retryMinMs < 0 || retryMaxMs < retryMinMs) {
-    throw new LedgerError('VALIDATION_ERROR', 'Invalid file-lock timing options');
+  if (
+    timeoutMs < 0 ||
+    staleMs < 0 ||
+    retryMinMs < 0 ||
+    retryMaxMs < retryMinMs
+  ) {
+    throw new LedgerError(
+      "VALIDATION_ERROR",
+      "Invalid file-lock timing options",
+    );
   }
 
   const now = options.now ?? Date.now;
   const pid = options.pid ?? process.pid;
   const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
   const directory = options.directory;
-  const canonical = join(directory, '.ledger.lock');
+  const canonical = join(directory, ".ledger.lock");
   const token = randomUUID();
   const staging = join(directory, `.ledger.lock.stage-${token}`);
   const owner: LockOwner = { pid, token, acquiredAtMs: now() };
@@ -240,8 +249,8 @@ export async function acquireFileLock(
         const published = await readOwner(canonical);
         if (published.token !== token) {
           throw new LedgerError(
-            'LOCK_CORRUPT',
-            'Published lock ownership could not be verified',
+            "LOCK_CORRUPT",
+            "Published lock ownership could not be verified",
             { expectedToken: token, actualToken: published.token },
           );
         }
@@ -260,8 +269,8 @@ export async function acquireFileLock(
               const current = await readOwner(canonical);
               if (current.token !== token) {
                 throw new LedgerError(
-                  'LOCK_CORRUPT',
-                  'Refusing to release a lock owned by another process',
+                  "LOCK_CORRUPT",
+                  "Refusing to release a lock owned by another process",
                   { expectedToken: token, actualToken: current.token },
                 );
               }
@@ -271,7 +280,7 @@ export async function acquireFileLock(
               } catch (error) {
                 const code = (error as NodeJS.ErrnoException).code;
                 if (
-                  (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') ||
+                  (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
                   performance.now() >= releaseDeadline
                 ) {
                   throw error;
@@ -288,9 +297,9 @@ export async function acquireFileLock(
         if (error instanceof LedgerError) throw error;
         const code = (error as NodeJS.ErrnoException).code;
         const contended =
-          code === 'EEXIST' ||
-          code === 'ENOTEMPTY' ||
-          code === 'EPERM' ||
+          code === "EEXIST" ||
+          code === "ENOTEMPTY" ||
+          code === "EPERM" ||
           (await pathExists(canonical));
         if (!contended) throw error;
       }
@@ -310,10 +319,14 @@ export async function acquireFileLock(
         continue;
       }
       if (performance.now() - startedAt >= timeoutMs) {
-        throw new LedgerError('LOCK_TIMEOUT', 'Timed out waiting for the ledger lock', {
-          directory,
-          ownerPid: observed.pid,
-        });
+        throw new LedgerError(
+          "LOCK_TIMEOUT",
+          "Timed out waiting for the ledger lock",
+          {
+            directory,
+            ownerPid: observed.pid,
+          },
+        );
       }
       await delay(randomDelay(retryMinMs, retryMaxMs));
     }

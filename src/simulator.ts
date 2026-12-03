@@ -1,4 +1,4 @@
-import { AmbiguousProviderError } from './reconciler.js';
+import { AmbiguousProviderError } from "./reconciler.js";
 import type {
   LookupCapableAdapter,
   LookupInput,
@@ -7,19 +7,23 @@ import type {
   ProviderAttemptDescriptor,
   ProviderCallInput,
   ProviderCallResult,
-} from './reconciler.js';
+} from "./reconciler.js";
 
 export type SimulationScenario =
-  | { readonly kind: 'success'; readonly costMicros: number; readonly response: string }
   | {
-      readonly kind: 'late_success';
+      readonly kind: "success";
+      readonly costMicros: number;
+      readonly response: string;
+    }
+  | {
+      readonly kind: "late_success";
       readonly delayMs: number;
       readonly costMicros: number;
       readonly response: string;
     }
-  | { readonly kind: 'not_sent' }
-  | { readonly kind: 'transport_error' }
-  | { readonly kind: 'lost_response' };
+  | { readonly kind: "not_sent" }
+  | { readonly kind: "transport_error" }
+  | { readonly kind: "lost_response" };
 
 interface SimulationOptions {
   readonly scenario: SimulationScenario;
@@ -27,9 +31,10 @@ interface SimulationOptions {
   readonly accountScope?: string;
 }
 
-abstract class BaseSimulatedProvider
-  implements ProviderAdapter<{ prompt: string }, string>
-{
+abstract class BaseSimulatedProvider implements ProviderAdapter<
+  { prompt: string },
+  string
+> {
   public readonly providerId: string;
   public readonly accountScope: string;
   protected readonly scenario: SimulationScenario;
@@ -37,8 +42,8 @@ abstract class BaseSimulatedProvider
 
   protected constructor(options: SimulationOptions) {
     this.scenario = options.scenario;
-    this.providerId = options.providerId ?? 'simulated';
-    this.accountScope = options.accountScope ?? 'tenant-a';
+    this.providerId = options.providerId ?? "simulated";
+    this.accountScope = options.accountScope ?? "tenant-a";
   }
 
   public lookupKeyFor(attempt: ProviderAttemptDescriptor): string {
@@ -51,41 +56,46 @@ abstract class BaseSimulatedProvider
     const reference = `${this.providerId}:${input.lookupKey}:result`;
     const scenario = this.scenario;
     switch (scenario.kind) {
-      case 'success':
+      case "success":
         this.lookupResults.set(input.lookupKey, {
-          kind: 'measured',
+          kind: "measured",
           costMicros: scenario.costMicros,
           reference,
         });
         return {
-          kind: 'success',
+          kind: "success",
           response: scenario.response,
           costMicros: scenario.costMicros,
           reference,
         };
-      case 'late_success':
+      case "late_success":
         await new Promise((resolve) => setTimeout(resolve, scenario.delayMs));
         this.lookupResults.set(input.lookupKey, {
-          kind: 'measured',
+          kind: "measured",
           costMicros: scenario.costMicros,
           reference,
         });
         return {
-          kind: 'success',
+          kind: "success",
           response: scenario.response,
           costMicros: scenario.costMicros,
           reference,
         };
-      case 'not_sent':
-        this.lookupResults.set(input.lookupKey, { kind: 'not_sent', reference });
-        return {
-          kind: 'not_sent',
+      case "not_sent":
+        this.lookupResults.set(input.lookupKey, {
+          kind: "not_sent",
           reference,
-          reason: 'Simulated failure before the network call',
+        });
+        return {
+          kind: "not_sent",
+          reference,
+          reason: "Simulated failure before the network call",
         };
-      case 'transport_error':
-        throw new AmbiguousProviderError('Simulated ambiguous transport failure');
-      case 'lost_response':
+      case "transport_error":
+        throw new AmbiguousProviderError(
+          "Simulated ambiguous transport failure",
+        );
+      case "lost_response":
         return new Promise<never>(() => undefined);
     }
   }
@@ -102,7 +112,7 @@ export class LookupSimulatedProvider
   public async lookup(input: LookupInput): Promise<LookupResult> {
     return (
       this.lookupResults.get(input.lookupKey) ?? {
-        kind: 'unknown',
+        kind: "unknown",
         reference: `${this.providerId}:${input.lookupKey}:lookup`,
       }
     );

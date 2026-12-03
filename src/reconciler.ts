@@ -5,13 +5,13 @@ export interface ProviderAttemptDescriptor {
 
 export type ProviderCallResult<Response> =
   | {
-      readonly kind: 'success';
+      readonly kind: "success";
       readonly response: Response;
       readonly costMicros: number;
       readonly reference: string;
     }
   | {
-      readonly kind: 'not_sent';
+      readonly kind: "not_sent";
       readonly reference: string;
       readonly reason: string;
     };
@@ -25,18 +25,20 @@ export interface ProviderAdapter<Request = unknown, Response = unknown> {
   readonly providerId: string;
   readonly accountScope: string;
   lookupKeyFor(attempt: ProviderAttemptDescriptor): string;
-  call(input: ProviderCallInput<Request>): Promise<ProviderCallResult<Response>>;
+  call(
+    input: ProviderCallInput<Request>,
+  ): Promise<ProviderCallResult<Response>>;
 }
 
 export type LookupResult =
   | {
-      readonly kind: 'measured';
+      readonly kind: "measured";
       readonly costMicros: number;
       readonly reference: string;
     }
-  | { readonly kind: 'not_sent'; readonly reference: string }
-  | { readonly kind: 'pending'; readonly reference: string }
-  | { readonly kind: 'unknown'; readonly reference: string };
+  | { readonly kind: "not_sent"; readonly reference: string }
+  | { readonly kind: "pending"; readonly reference: string }
+  | { readonly kind: "unknown"; readonly reference: string };
 
 export interface LookupInput {
   readonly attemptId: string;
@@ -44,20 +46,22 @@ export interface LookupInput {
   readonly lookupKey: string;
 }
 
-export interface LookupCapableAdapter<Request = unknown, Response = unknown>
-  extends ProviderAdapter<Request, Response> {
+export interface LookupCapableAdapter<
+  Request = unknown,
+  Response = unknown,
+> extends ProviderAdapter<Request, Response> {
   lookup(input: LookupInput): Promise<LookupResult>;
 }
 
 export function hasLookup(
   adapter: ProviderAdapter,
 ): adapter is LookupCapableAdapter {
-  return 'lookup' in adapter && typeof adapter.lookup === 'function';
+  return "lookup" in adapter && typeof adapter.lookup === "function";
 }
 
 export class AmbiguousProviderError extends Error {
-  public constructor(message = 'Provider call outcome is ambiguous') {
+  public constructor(message = "Provider call outcome is ambiguous") {
     super(message);
-    this.name = 'AmbiguousProviderError';
+    this.name = "AmbiguousProviderError";
   }
 }

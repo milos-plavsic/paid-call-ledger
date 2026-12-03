@@ -1,33 +1,37 @@
-import { createHash } from 'node:crypto';
+import { createHash } from "node:crypto";
 
 import {
   ledgerEventSchema,
   unhashedLedgerEventSchema,
   type LedgerEvent,
   type UnhashedLedgerEvent,
-} from './schema.js';
+} from "./schema.js";
 
-export const GENESIS_HASH = '0'.repeat(64);
+export const GENESIS_HASH = "0".repeat(64);
 
 function canonicalize(value: unknown): string {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
     return JSON.stringify(value);
   }
-  if (typeof value === 'number') {
+  if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new TypeError('Canonical JSON does not support non-finite numbers');
+      throw new TypeError("Canonical JSON does not support non-finite numbers");
     }
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalize(item)).join(',')}]`;
+    return `[${value.map((item) => canonicalize(item)).join(",")}]`;
   }
-  if (typeof value === 'object' && value !== undefined) {
+  if (typeof value === "object" && value !== undefined) {
     const record = value as Record<string, unknown>;
     const entries = Object.keys(record)
       .sort()
       .map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`);
-    return `{${entries.join(',')}}`;
+    return `{${entries.join(",")}}`;
   }
   throw new TypeError(`Unsupported canonical JSON value: ${typeof value}`);
 }
@@ -44,9 +48,9 @@ export function calculateEventHash(
   event: UnhashedLedgerEvent,
   previousHash: string,
 ): string {
-  return createHash('sha256')
-    .update(eventHashInput(event, previousHash), 'utf8')
-    .digest('hex');
+  return createHash("sha256")
+    .update(eventHashInput(event, previousHash), "utf8")
+    .digest("hex");
 }
 
 export function hashEvent(

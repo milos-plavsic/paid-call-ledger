@@ -1,4 +1,7 @@
-import { FileLedgerStore, type FileStoreFaultStage } from '../../src/store/file-store.js';
+import {
+  FileLedgerStore,
+  type FileStoreFaultStage,
+} from "../../src/store/file-store.js";
 
 const [directory, crashStage] = process.argv.slice(2);
 if (directory === undefined || crashStage === undefined) {
@@ -17,10 +20,10 @@ if (directory === undefined || crashStage === undefined) {
       {
         schemaVersion: 1,
         sequence: 1,
-        eventId: 'evt_1',
-        type: 'ledger_initialized',
-        recordedAt: '2026-12-03T10:00:00.000Z',
-        payload: { ledgerId: 'ledger_1', currency: 'USD' },
+        eventId: "evt_1",
+        type: "ledger_initialized",
+        recordedAt: "2026-12-03T10:00:00.000Z",
+        payload: { ledgerId: "ledger_1", currency: "USD" },
       },
     ]);
   });

@@ -1,33 +1,33 @@
-import { createHash } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createHash } from "node:crypto";
+import { mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { LedgerError } from '../src/domain/errors.js';
-import { PaidCallLedger } from '../src/ledger.js';
+import { LedgerError } from "../src/domain/errors.js";
+import { PaidCallLedger } from "../src/ledger.js";
 import {
   LookupSimulatedProvider,
   NoLookupSimulatedProvider,
-} from '../src/simulator.js';
-import { FileLedgerStore } from '../src/store/file-store.js';
+} from "../src/simulator.js";
+import { FileLedgerStore } from "../src/store/file-store.js";
 
 const cleanup: string[] = [];
 
 function digest(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
+  return createHash("sha256").update(value).digest("hex");
 }
 
 afterEach(async () => {
   await Promise.all(
-    cleanup.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    cleanup
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
 
-describe('evidence-backed reconciliation', () => {
+describe("evidence-backed reconciliation", () => {
   let ledger: PaidCallLedger;
 
   beforeEach(async () => {
@@ -38,7 +38,7 @@ describe('evidence-backed reconciliation', () => {
     await mkdir(directory, { recursive: true });
     cleanup.push(directory);
     ledger = new PaidCallLedger({ store: new FileLedgerStore({ directory }) });
-    await ledger.initialize({ ledgerId: 'ledger_1', currency: 'USD' });
+    await ledger.initialize({ ledgerId: "ledger_1", currency: "USD" });
     await ledger.configurePolicy({
       runCapMicros: 1_000,
       dayCapMicros: 1_000,
@@ -46,208 +46,210 @@ describe('evidence-backed reconciliation', () => {
     });
   });
 
-  async function inconclusive(logicalKey = 'logical-1') {
+  async function inconclusive(logicalKey = "logical-1") {
     const attempt = await ledger.reserve({
       logicalKey,
-      runId: 'run-1',
+      runId: "run-1",
       estimatedCostMicros: 100,
       provider: {
-        providerId: 'simulated',
-        accountScope: 'tenant-a',
+        providerId: "simulated",
+        accountScope: "tenant-a",
         lookupKey: `lookup-${logicalKey}`,
       },
-      policy: { mode: 'latest' },
+      policy: { mode: "latest" },
     });
     await ledger.markDispatched({ attemptId: attempt.attemptId });
     await ledger.markInconclusive({
       attemptId: attempt.attemptId,
-      reason: 'timeout',
+      reason: "timeout",
     });
     return attempt;
   }
 
-  it('records an aggregate report without resolving a single attempt', async () => {
+  it("records an aggregate report without resolving a single attempt", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
-      evidenceId: 'ev_aggregate',
-      kind: 'aggregate_usage',
-      windowStart: '2026-12-03T09:00:00.000Z',
-      windowEnd: '2026-12-03T10:00:00.000Z',
-      reference: 'billing-export:hour-10',
-      digest: digest('aggregate'),
-      recordedBy: 'billing-importer',
+      evidenceId: "ev_aggregate",
+      kind: "aggregate_usage",
+      windowStart: "2026-12-03T09:00:00.000Z",
+      windowEnd: "2026-12-03T10:00:00.000Z",
+      reference: "billing-export:hour-10",
+      digest: digest("aggregate"),
+      recordedBy: "billing-importer",
     });
 
-    expect((await ledger.status()).attempts.get(attempt.attemptId)).toMatchObject({
-      status: 'INCONCLUSIVE',
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId),
+    ).toMatchObject({
+      status: "INCONCLUSIVE",
       effectiveCostMicros: 100n,
     });
   });
 
-  it('refuses to call aggregate evidence a measured settlement', async () => {
+  it("refuses to call aggregate evidence a measured settlement", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
-      evidenceId: 'ev_aggregate',
-      kind: 'aggregate_usage',
-      reference: 'billing-export:hour-10',
-      digest: digest('aggregate'),
-      recordedBy: 'billing-importer',
+      evidenceId: "ev_aggregate",
+      kind: "aggregate_usage",
+      reference: "billing-export:hour-10",
+      digest: digest("aggregate"),
+      recordedBy: "billing-importer",
     });
 
     await expect(
       ledger.resolve({
         attemptId: attempt.attemptId,
         decision: {
-          outcome: 'settled_measured',
-          decidedBy: 'operator',
-          actor: 'operator:alice',
-          rationale: 'Cannot attribute aggregate usage exactly',
-          evidenceIds: ['ev_aggregate'],
+          outcome: "settled_measured",
+          decidedBy: "operator",
+          actor: "operator:alice",
+          rationale: "Cannot attribute aggregate usage exactly",
+          evidenceIds: ["ev_aggregate"],
           costMicros: 80,
         },
       }),
     ).rejects.toMatchObject<Partial<LedgerError>>({
-      code: 'RECONCILIATION_EVIDENCE_REQUIRED',
+      code: "RECONCILIATION_EVIDENCE_REQUIRED",
     });
   });
 
-  it('settles assumed only at the reservation and remains charged', async () => {
+  it("settles assumed only at the reservation and remains charged", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
-      evidenceId: 'ev_aggregate',
-      kind: 'aggregate_usage',
-      reference: 'billing-export:hour-10',
-      digest: digest('aggregate'),
-      recordedBy: 'billing-importer',
+      evidenceId: "ev_aggregate",
+      kind: "aggregate_usage",
+      reference: "billing-export:hour-10",
+      digest: digest("aggregate"),
+      recordedBy: "billing-importer",
     });
 
     const resolved = await ledger.resolve({
       attemptId: attempt.attemptId,
       decision: {
-        outcome: 'settled_assumed',
-        decidedBy: 'operator',
-        actor: 'operator:alice',
-        rationale: 'Conservatively assume this request was charged',
-        evidenceIds: ['ev_aggregate'],
+        outcome: "settled_assumed",
+        decidedBy: "operator",
+        actor: "operator:alice",
+        rationale: "Conservatively assume this request was charged",
+        evidenceIds: ["ev_aggregate"],
         costMicros: 100,
       },
     });
     expect(resolved).toMatchObject({
-      status: 'SETTLED',
+      status: "SETTLED",
       effectiveCostMicros: 100n,
     });
     await expect(
       ledger.reserve({
-        logicalKey: 'logical-1',
-        runId: 'run-1',
+        logicalKey: "logical-1",
+        runId: "run-1",
         estimatedCostMicros: 1,
         provider: {
-          providerId: 'simulated',
-          accountScope: 'tenant-a',
-          lookupKey: 'retry-without-authorization',
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: "retry-without-authorization",
         },
-        policy: { mode: 'latest' },
+        policy: { mode: "latest" },
       }),
-    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
   });
 
-  it('requires non-aggregate proof for an operator not_sent decision', async () => {
-    const attempt = await inconclusive('logical-not-sent');
+  it("requires non-aggregate proof for an operator not_sent decision", async () => {
+    const attempt = await inconclusive("logical-not-sent");
     await ledger.recordEvidence({
-      evidenceId: 'ev_aggregate',
-      kind: 'aggregate_usage',
-      reference: 'billing-export:hour-10',
-      digest: digest('aggregate'),
-      recordedBy: 'billing-importer',
+      evidenceId: "ev_aggregate",
+      kind: "aggregate_usage",
+      reference: "billing-export:hour-10",
+      digest: digest("aggregate"),
+      recordedBy: "billing-importer",
     });
     const decision = {
-      outcome: 'not_sent' as const,
-      decidedBy: 'operator' as const,
-      actor: 'operator:alice',
-      rationale: 'Transport trace reviewed',
-      evidenceIds: ['ev_aggregate'],
+      outcome: "not_sent" as const,
+      decidedBy: "operator" as const,
+      actor: "operator:alice",
+      rationale: "Transport trace reviewed",
+      evidenceIds: ["ev_aggregate"],
       costMicros: 0 as const,
     };
     await expect(
       ledger.resolve({ attemptId: attempt.attemptId, decision }),
-    ).rejects.toMatchObject({ code: 'RECONCILIATION_EVIDENCE_REQUIRED' });
+    ).rejects.toMatchObject({ code: "RECONCILIATION_EVIDENCE_REQUIRED" });
 
     await ledger.recordEvidence({
-      evidenceId: 'ev_transport',
+      evidenceId: "ev_transport",
       attemptId: attempt.attemptId,
-      kind: 'transport_log',
+      kind: "transport_log",
       provider: attempt.provider,
-      reference: 'transport-log:no-socket-opened',
-      digest: digest('no socket'),
-      recordedBy: 'operator:alice',
+      reference: "transport-log:no-socket-opened",
+      digest: digest("no socket"),
+      recordedBy: "operator:alice",
     });
     const resolved = await ledger.resolve({
       attemptId: attempt.attemptId,
-      decision: { ...decision, evidenceIds: ['ev_transport'] },
+      decision: { ...decision, evidenceIds: ["ev_transport"] },
     });
     expect(resolved.effectiveCostMicros).toBe(0n);
 
     await expect(
       ledger.reserve({
-        logicalKey: 'logical-not-sent',
-        runId: 'run-1',
+        logicalKey: "logical-not-sent",
+        runId: "run-1",
         estimatedCostMicros: 1,
         provider: {
-          providerId: 'simulated',
-          accountScope: 'tenant-a',
-          lookupKey: 'lookup-safe-retry',
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: "lookup-safe-retry",
         },
-        policy: { mode: 'latest' },
+        policy: { mode: "latest" },
       }),
     ).resolves.toMatchObject({ attemptNumber: 2 });
   });
 
-  it('refuses evidence bound to a different provider account', async () => {
+  it("refuses evidence bound to a different provider account", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
-      evidenceId: 'ev_wrong_account',
+      evidenceId: "ev_wrong_account",
       attemptId: attempt.attemptId,
-      kind: 'provider_lookup',
-      provider: { ...attempt.provider, accountScope: 'tenant-b' },
+      kind: "provider_lookup",
+      provider: { ...attempt.provider, accountScope: "tenant-b" },
       measuredCostMicros: 50,
-      reference: 'lookup-result',
-      digest: digest('lookup'),
-      recordedBy: 'reconciler',
+      reference: "lookup-result",
+      digest: digest("lookup"),
+      recordedBy: "reconciler",
     });
 
     await expect(
       ledger.resolve({
         attemptId: attempt.attemptId,
         decision: {
-          outcome: 'settled_measured',
-          decidedBy: 'provider_lookup',
-          actor: 'reconciler',
-          rationale: 'Lookup returned measured usage',
-          evidenceIds: ['ev_wrong_account'],
+          outcome: "settled_measured",
+          decidedBy: "provider_lookup",
+          actor: "reconciler",
+          rationale: "Lookup returned measured usage",
+          evidenceIds: ["ev_wrong_account"],
           costMicros: 50,
         },
       }),
-    ).rejects.toMatchObject({ code: 'RECONCILIATION_EVIDENCE_REQUIRED' });
+    ).rejects.toMatchObject({ code: "RECONCILIATION_EVIDENCE_REQUIRED" });
   });
 
-  it('makes identical resolution idempotent and rejects a conflicting second result', async () => {
+  it("makes identical resolution idempotent and rejects a conflicting second result", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
-      evidenceId: 'ev_usage',
+      evidenceId: "ev_usage",
       attemptId: attempt.attemptId,
-      kind: 'late_response',
+      kind: "late_response",
       provider: attempt.provider,
       measuredCostMicros: 40,
-      reference: 'late-response',
-      digest: digest('late'),
-      recordedBy: 'executor',
+      reference: "late-response",
+      digest: digest("late"),
+      recordedBy: "executor",
     });
     const decision = {
-      outcome: 'settled_measured' as const,
-      decidedBy: 'late_response' as const,
-      actor: 'executor',
-      rationale: 'Late response included usage',
-      evidenceIds: ['ev_usage'],
+      outcome: "settled_measured" as const,
+      decidedBy: "late_response" as const,
+      actor: "executor",
+      rationale: "Late response included usage",
+      evidenceIds: ["ev_usage"],
       costMicros: 40,
     };
     await ledger.resolve({ attemptId: attempt.attemptId, decision });
@@ -260,84 +262,88 @@ describe('evidence-backed reconciliation', () => {
         attemptId: attempt.attemptId,
         decision: { ...decision, costMicros: 41 },
       }),
-    ).rejects.toMatchObject({ code: 'CONFLICTING_RESOLUTION' });
+    ).rejects.toMatchObject({ code: "CONFLICTING_RESOLUTION" });
   });
 
-  it('automatically reconciles measured lookup and validates adapter identity', async () => {
+  it("automatically reconciles measured lookup and validates adapter identity", async () => {
     const attempt = await inconclusive();
     const adapter = new LookupSimulatedProvider({
-      scenario: { kind: 'lost_response' },
+      scenario: { kind: "lost_response" },
     });
     adapter.setLookupResult(attempt.provider.lookupKey, {
-      kind: 'measured',
+      kind: "measured",
       costMicros: 65,
-      reference: 'provider-lookup:65',
+      reference: "provider-lookup:65",
     });
 
     await expect(
       ledger.reconcileWith({ attemptId: attempt.attemptId, adapter }),
-    ).resolves.toMatchObject({ status: 'resolved', outcome: 'settled_measured' });
-    expect((await ledger.status()).attempts.get(attempt.attemptId)?.effectiveCostMicros).toBe(
-      65n,
-    );
+    ).resolves.toMatchObject({
+      status: "resolved",
+      outcome: "settled_measured",
+    });
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId)
+        ?.effectiveCostMicros,
+    ).toBe(65n);
   });
 
-  it('requires manual evidence when the adapter has no lookup capability', async () => {
+  it("requires manual evidence when the adapter has no lookup capability", async () => {
     const attempt = await inconclusive();
     const adapter = new NoLookupSimulatedProvider({
-      scenario: { kind: 'lost_response' },
+      scenario: { kind: "lost_response" },
     });
 
     await expect(
       ledger.reconcileWith({ attemptId: attempt.attemptId, adapter }),
-    ).resolves.toEqual({ status: 'manual_required' });
+    ).resolves.toEqual({ status: "manual_required" });
   });
 
-  it('authorizes and consumes exactly one possible-double-charge retry', async () => {
-    const attempt = await inconclusive('logical-risky');
+  it("authorizes and consumes exactly one possible-double-charge retry", async () => {
+    const attempt = await inconclusive("logical-risky");
     await ledger.recordEvidence({
-      evidenceId: 'ev_aggregate',
-      kind: 'aggregate_usage',
-      reference: 'billing-export:hour-10',
-      digest: digest('aggregate'),
-      recordedBy: 'billing-importer',
+      evidenceId: "ev_aggregate",
+      kind: "aggregate_usage",
+      reference: "billing-export:hour-10",
+      digest: digest("aggregate"),
+      recordedBy: "billing-importer",
     });
 
     const retry = await ledger.authorizeAndReserveRetry({
       attemptId: attempt.attemptId,
-      actor: 'operator:alice',
-      rationale: 'User explicitly accepted a possible duplicate charge',
-      evidenceIds: ['ev_aggregate'],
+      actor: "operator:alice",
+      rationale: "User explicitly accepted a possible duplicate charge",
+      evidenceIds: ["ev_aggregate"],
       acceptPossibleDoubleCharge: true,
       reservation: {
-        runId: 'run-1',
+        runId: "run-1",
         estimatedCostMicros: 100,
         provider: {
-          providerId: 'simulated',
-          accountScope: 'tenant-a',
-          lookupKey: 'lookup-retry-2',
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: "lookup-retry-2",
         },
-        policy: { mode: 'latest' },
+        policy: { mode: "latest" },
       },
     });
     expect(retry).toMatchObject({
-      logicalKey: 'logical-risky',
+      logicalKey: "logical-risky",
       attemptNumber: 2,
     });
     expect((await ledger.status()).currentDayExposureMicros).toBe(200n);
 
     await expect(
       ledger.reserve({
-        logicalKey: 'logical-risky',
-        runId: 'run-1',
+        logicalKey: "logical-risky",
+        runId: "run-1",
         estimatedCostMicros: 1,
         provider: {
-          providerId: 'simulated',
-          accountScope: 'tenant-a',
-          lookupKey: 'lookup-retry-3',
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: "lookup-retry-3",
         },
-        policy: { mode: 'latest' },
+        policy: { mode: "latest" },
       }),
-    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
   });
 });

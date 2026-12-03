@@ -1,19 +1,16 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from "node:crypto";
 
-import type { PaidCallLedger, PolicySelection } from './ledger.js';
-import type {
-  ProviderAdapter,
-  ProviderCallResult,
-} from './reconciler.js';
+import type { PaidCallLedger, PolicySelection } from "./ledger.js";
+import type { ProviderAdapter, ProviderCallResult } from "./reconciler.js";
 
 export type PaidCallResult<Response> =
   | {
-      readonly status: 'settled';
+      readonly status: "settled";
       readonly attemptId: string;
       readonly response: Response;
     }
-  | { readonly status: 'not_sent'; readonly attemptId: string }
-  | { readonly status: 'inconclusive'; readonly attemptId: string };
+  | { readonly status: "not_sent"; readonly attemptId: string }
+  | { readonly status: "inconclusive"; readonly attemptId: string };
 
 export interface ExecutePaidCallInput<Request, Response> {
   readonly ledger: PaidCallLedger;
@@ -28,10 +25,13 @@ export interface ExecutePaidCallInput<Request, Response> {
   readonly onBackgroundError?: (error: unknown) => void;
 }
 
-function digestEvidence(reference: string, result: ProviderCallResult<unknown>): string {
-  return createHash('sha256')
-    .update(JSON.stringify({ reference, result }), 'utf8')
-    .digest('hex');
+function digestEvidence(
+  reference: string,
+  result: ProviderCallResult<unknown>,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ reference, result }), "utf8")
+    .digest("hex");
 }
 
 async function settleProviderResult<Response>(
@@ -46,27 +46,29 @@ async function settleProviderResult<Response>(
   late: boolean,
 ): Promise<void> {
   const evidenceId = `ev_${attemptId}_provider_result`;
-  const evidenceKind = late ? 'late_response' : 'provider_response';
+  const evidenceKind = late ? "late_response" : "provider_response";
   await ledger.recordEvidence({
     evidenceId,
     attemptId,
     kind: evidenceKind,
     provider,
-    ...(result.kind === 'success' ? { measuredCostMicros: result.costMicros } : {}),
+    ...(result.kind === "success"
+      ? { measuredCostMicros: result.costMicros }
+      : {}),
     reference: result.reference,
     digest: digestEvidence(result.reference, result),
     recordedBy: `adapter:${provider.providerId}`,
   });
-  if (result.kind === 'success') {
+  if (result.kind === "success") {
     await ledger.resolve({
       attemptId,
       decision: {
-        outcome: 'settled_measured',
-        decidedBy: late ? 'late_response' : 'provider_response',
+        outcome: "settled_measured",
+        decidedBy: late ? "late_response" : "provider_response",
         actor: `adapter:${provider.providerId}`,
         rationale: late
-          ? 'Provider usage arrived after the local timeout'
-          : 'Provider response included measured usage',
+          ? "Provider usage arrived after the local timeout"
+          : "Provider response included measured usage",
         evidenceIds: [evidenceId],
         costMicros: result.costMicros,
       },
@@ -75,8 +77,8 @@ async function settleProviderResult<Response>(
     await ledger.resolve({
       attemptId,
       decision: {
-        outcome: 'not_sent',
-        decidedBy: 'provider_response',
+        outcome: "not_sent",
+        decidedBy: "provider_response",
         actor: `adapter:${provider.providerId}`,
         rationale: result.reason,
         evidenceIds: [evidenceId],
@@ -112,7 +114,7 @@ export async function executePaidCall<Request, Response>(
     request: input.request,
     lookupKey,
   });
-  const timeout = Symbol('timeout');
+  const timeout = Symbol("timeout");
   let timer: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<typeof timeout>((resolve) => {
     timer = setTimeout(() => resolve(timeout), input.timeoutMs);
@@ -125,9 +127,9 @@ export async function executePaidCall<Request, Response>(
     if (timer !== undefined) clearTimeout(timer);
     await input.ledger.markInconclusive({
       attemptId: reservation.attemptId,
-      reason: 'transport_error',
+      reason: "transport_error",
     });
-    return { status: 'inconclusive', attemptId: reservation.attemptId };
+    return { status: "inconclusive", attemptId: reservation.attemptId };
   }
   if (timer !== undefined) clearTimeout(timer);
 
@@ -139,36 +141,38 @@ export async function executePaidCall<Request, Response>(
       raced,
       false,
     );
-    return raced.kind === 'success'
+    return raced.kind === "success"
       ? {
-          status: 'settled',
+          status: "settled",
           attemptId: reservation.attemptId,
           response: raced.response,
         }
-      : { status: 'not_sent', attemptId: reservation.attemptId };
+      : { status: "not_sent", attemptId: reservation.attemptId };
   }
 
   await input.ledger.markInconclusive({
     attemptId: reservation.attemptId,
-    reason: 'timeout',
+    reason: "timeout",
   });
-  void providerPromise.then(
-    async (lateResult) => {
-      await settleProviderResult(
-        input.ledger,
-        reservation.attemptId,
-        provider,
-        lateResult,
-        true,
-      );
-    },
-    () => undefined,
-  ).catch((error: unknown) => {
-    try {
-      input.onBackgroundError?.(error);
-    } catch {
-      // Observability hooks must not create another unhandled rejection.
-    }
-  });
-  return { status: 'inconclusive', attemptId: reservation.attemptId };
+  void providerPromise
+    .then(
+      async (lateResult) => {
+        await settleProviderResult(
+          input.ledger,
+          reservation.attemptId,
+          provider,
+          lateResult,
+          true,
+        );
+      },
+      () => undefined,
+    )
+    .catch((error: unknown) => {
+      try {
+        input.onBackgroundError?.(error);
+      } catch {
+        // Observability hooks must not create another unhandled rejection.
+      }
+    });
+  return { status: "inconclusive", attemptId: reservation.attemptId };
 }
