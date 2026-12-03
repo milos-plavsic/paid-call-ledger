@@ -28,3 +28,42 @@ export {
   type LogicalKeyState,
   type ReservationPermission,
 } from './domain/replay.js';
+export {
+  PaidCallLedger,
+  type EvidenceInput,
+  type JsonLedgerStatus,
+  type LedgerStatus,
+  type PaidCallLedgerOptions,
+  type PolicySelection,
+  type ReserveInput,
+} from './ledger.js';
+export {
+  executePaidCall,
+  type ExecutePaidCallInput,
+  type PaidCallResult,
+} from './executor.js';
+export {
+  AmbiguousProviderError,
+  hasLookup,
+  type LookupCapableAdapter,
+  type LookupInput,
+  type LookupResult,
+  type ProviderAdapter,
+  type ProviderAttemptDescriptor,
+  type ProviderCallInput,
+  type ProviderCallResult,
+} from './reconciler.js';
+export {
+  LookupSimulatedProvider,
+  NoLookupSimulatedProvider,
+  type SimulationScenario,
+} from './simulator.js';
+export {
+  FileLedgerStore,
+  type FileLedgerStoreOptions,
+} from './store/file-store.js';
+export type {
+  LedgerStore,
+  LedgerTransaction,
+  VerificationResult,
+} from './store/types.js';

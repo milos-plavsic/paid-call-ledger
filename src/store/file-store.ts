@@ -46,6 +46,7 @@ export interface FileLedgerStoreOptions {
   readonly directory: string;
   readonly clock?: () => Date;
   readonly lockOptions?: Omit<FileLockOptions, 'directory'>;
+  /** @internal Test-only crash-boundary injection. */
   readonly faultInjector?: (stage: FileStoreFaultStage) => void | Promise<void>;
 }
 
