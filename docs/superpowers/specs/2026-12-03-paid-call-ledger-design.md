@@ -142,7 +142,7 @@ Evidence records are immutable, typed, timestamped, and may include a redacted s
 2. An aggregate usage report records its provider, UTC window, total cost, source/digest, and candidate attempts. It can bound or inform cost but cannot automatically prove or resolve one attempt.
 3. An operator decision resolves the attempt, citing one or more evidence IDs.
 
-Resolution events record `outcome`, `decidedBy` (`late_response`, `provider_lookup`, or `operator`), `actor`, evidence IDs, rationale, and the applicable cost. `settled_measured` requires measured usage; `settled_assumed` always uses the attempt's reserved cost; `not_sent` always uses zero.
+Resolution events record `outcome`, `decidedBy` (`provider_response`, `late_response`, `provider_lookup`, or `operator`), `actor`, evidence IDs, rationale, and the applicable cost. `provider_response` distinguishes an immediate adapter result from a late result or later lookup without pretending an automated adapter is an operator. `settled_measured` requires measured usage; `settled_assumed` always uses the attempt's reserved cost; `not_sent` always uses zero.
 
 ## Cap accounting
 

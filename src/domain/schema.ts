@@ -49,7 +49,12 @@ export const resolutionDecisionSchema = z.discriminatedUnion('outcome', [
   z
     .object({
       outcome: z.literal('settled_measured'),
-      decidedBy: z.enum(['late_response', 'provider_lookup', 'operator']),
+      decidedBy: z.enum([
+        'provider_response',
+        'late_response',
+        'provider_lookup',
+        'operator',
+      ]),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
       evidenceIds: z.array(identifierSchema).min(1),
@@ -69,7 +74,7 @@ export const resolutionDecisionSchema = z.discriminatedUnion('outcome', [
   z
     .object({
       outcome: z.literal('not_sent'),
-      decidedBy: z.enum(['provider_lookup', 'operator']),
+      decidedBy: z.enum(['provider_response', 'provider_lookup', 'operator']),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
       evidenceIds: z.array(identifierSchema).min(1),
@@ -101,6 +106,7 @@ const basePayloads = {
       evidenceId: identifierSchema,
       attemptId: identifierSchema.optional(),
       kind: z.enum([
+        'provider_response',
         'late_response',
         'provider_lookup',
         'aggregate_usage',

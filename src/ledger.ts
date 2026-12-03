@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { z } from 'zod';
 
@@ -11,11 +11,17 @@ import {
 import {
   moneyMicrosSchema,
   providerIdentitySchema,
+  resolutionDecisionSchema,
   type Policy,
   type ProviderIdentity,
+  type ResolutionDecision,
   type UnhashedLedgerEvent,
 } from './domain/schema.js';
 import type { LedgerStore, VerificationResult } from './store/types.js';
+import {
+  hasLookup,
+  type ProviderAdapter,
+} from './reconciler.js';
 
 const identifierSchema = z.string().min(1).max(256);
 const currencySchema = z.string().regex(/^[A-Z]{3}$/u);
@@ -47,6 +53,30 @@ const reserveInputSchema = z
 
 export type PolicySelection = z.infer<typeof policySelectionSchema>;
 export type ReserveInput = z.infer<typeof reserveInputSchema>;
+
+const evidenceInputSchema = z
+  .object({
+    evidenceId: identifierSchema.optional(),
+    attemptId: identifierSchema.optional(),
+    kind: z.enum([
+      'provider_response',
+      'late_response',
+      'provider_lookup',
+      'aggregate_usage',
+      'operator_attestation',
+      'transport_log',
+    ]),
+    provider: providerIdentitySchema.optional(),
+    windowStart: z.iso.datetime({ offset: true }).optional(),
+    windowEnd: z.iso.datetime({ offset: true }).optional(),
+    measuredCostMicros: moneyMicrosSchema.optional(),
+    reference: z.string().min(1).max(2_000),
+    digest: z.string().regex(/^[a-f0-9]{64}$/u),
+    recordedBy: identifierSchema,
+  })
+  .strict();
+
+export type EvidenceInput = z.input<typeof evidenceInputSchema>;
 
 export interface PaidCallLedgerOptions {
   readonly store: LedgerStore;
@@ -361,6 +391,404 @@ export class PaidCallLedger {
           payload: parsed,
         },
       ]);
+    });
+  }
+
+  public async recordEvidence(input: EvidenceInput): Promise<string> {
+    const parsed = evidenceInputSchema.parse(input);
+    return this.store.transact(async (transaction) => {
+      const evidenceId = parsed.evidenceId ?? this.#idFactory('ev');
+      const existing = transaction.state.evidence.get(evidenceId);
+      if (existing !== undefined) {
+        const sameProvider =
+          (existing.provider === undefined && parsed.provider === undefined) ||
+          (existing.provider !== undefined &&
+            parsed.provider !== undefined &&
+            existing.provider.providerId === parsed.provider.providerId &&
+            existing.provider.accountScope === parsed.provider.accountScope &&
+            existing.provider.lookupKey === parsed.provider.lookupKey);
+        if (
+          existing.attemptId === parsed.attemptId &&
+          existing.kind === parsed.kind &&
+          existing.measuredCostMicros === parsed.measuredCostMicros &&
+          existing.reference === parsed.reference &&
+          existing.digest === parsed.digest &&
+          sameProvider
+        ) {
+          return evidenceId;
+        }
+        throw new LedgerError(
+          'IDEMPOTENCY_CONFLICT',
+          'Evidence identifier already exists with different contents',
+          { evidenceId },
+        );
+      }
+      await transaction.append([
+        {
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 1,
+          eventId: this.#idFactory('evt'),
+          type: 'evidence_recorded',
+          recordedAt: this.#clock().toISOString(),
+          payload: {
+            evidenceId,
+            ...(parsed.attemptId === undefined ? {} : { attemptId: parsed.attemptId }),
+            kind: parsed.kind,
+            ...(parsed.provider === undefined ? {} : { provider: parsed.provider }),
+            ...(parsed.windowStart === undefined
+              ? {}
+              : { windowStart: parsed.windowStart }),
+            ...(parsed.windowEnd === undefined ? {} : { windowEnd: parsed.windowEnd }),
+            ...(parsed.measuredCostMicros === undefined
+              ? {}
+              : { measuredCostMicros: parsed.measuredCostMicros }),
+            reference: parsed.reference,
+            digest: parsed.digest,
+            recordedBy: parsed.recordedBy,
+          },
+        },
+      ]);
+      return evidenceId;
+    });
+  }
+
+  public async resolve(input: {
+    readonly attemptId: string;
+    readonly decision: ResolutionDecision;
+  }): Promise<AttemptState> {
+    const parsed = z
+      .object({
+        attemptId: identifierSchema,
+        decision: resolutionDecisionSchema,
+      })
+      .strict()
+      .parse(input);
+    return this.store.transact(async (transaction) => {
+      const attempt = transaction.state.attempts.get(parsed.attemptId);
+      if (attempt === undefined) {
+        throw new LedgerError('NOT_FOUND', 'Attempt was not found', {
+          attemptId: parsed.attemptId,
+        });
+      }
+      if (attempt.decision !== undefined) {
+        if (JSON.stringify(attempt.decision) === JSON.stringify(parsed.decision)) {
+          return attempt;
+        }
+        throw new LedgerError(
+          'CONFLICTING_RESOLUTION',
+          'Attempt is already resolved with a different decision',
+          { attemptId: parsed.attemptId },
+        );
+      }
+
+      const evidence = parsed.decision.evidenceIds.map((evidenceId) => {
+        const item = transaction.state.evidence.get(evidenceId);
+        if (item === undefined) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Resolution cites evidence that is not recorded',
+            { evidenceId },
+          );
+        }
+        if (item.attemptId !== undefined && item.attemptId !== attempt.attemptId) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Resolution evidence belongs to another attempt',
+            { evidenceId, attemptId: item.attemptId },
+          );
+        }
+        if (
+          item.provider !== undefined &&
+          (item.provider.providerId !== attempt.provider.providerId ||
+            item.provider.accountScope !== attempt.provider.accountScope ||
+            item.provider.lookupKey !== attempt.provider.lookupKey)
+        ) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Resolution evidence provider identity does not match the attempt',
+            { evidenceId },
+          );
+        }
+        return item;
+      });
+
+      if (parsed.decision.outcome === 'settled_measured') {
+        const measured = evidence.some(
+          (item) =>
+            (item.kind === 'provider_response' ||
+              item.kind === 'late_response' ||
+              item.kind === 'provider_lookup') &&
+            item.measuredCostMicros === parsed.decision.costMicros,
+        );
+        if (!measured) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Measured settlement requires matching attempt-specific usage evidence',
+          );
+        }
+      } else if (parsed.decision.outcome === 'settled_assumed') {
+        if (parsed.decision.costMicros !== attempt.estimatedCostMicros) {
+          throw new LedgerError(
+            'VALIDATION_ERROR',
+            'Assumed settlement must use the reserved amount',
+          );
+        }
+      } else {
+        const supportsNotSent = evidence.some(
+          (item) =>
+            (parsed.decision.decidedBy === 'provider_lookup' &&
+              item.kind === 'provider_lookup') ||
+            (parsed.decision.decidedBy === 'provider_response' &&
+              (item.kind === 'provider_response' || item.kind === 'transport_log')) ||
+            (parsed.decision.decidedBy === 'operator' &&
+              (item.kind === 'operator_attestation' || item.kind === 'transport_log')),
+        );
+        if (!supportsNotSent) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Not-sent resolution requires lookup proof or explicit non-aggregate attestation',
+          );
+        }
+      }
+
+      await transaction.append([
+        {
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 1,
+          eventId: this.#idFactory('evt'),
+          type: 'call_resolved',
+          recordedAt: this.#clock().toISOString(),
+          payload: parsed,
+        },
+      ]);
+      const resolved = transaction.state.attempts.get(parsed.attemptId);
+      if (resolved === undefined) {
+        throw new LedgerError('INTEGRITY_ERROR', 'Resolution append did not replay');
+      }
+      return resolved;
+    });
+  }
+
+  public async reconcileWith(input: {
+    readonly attemptId: string;
+    readonly adapter: ProviderAdapter;
+  }): Promise<
+    | { readonly status: 'manual_required' }
+    | { readonly status: 'pending' | 'unknown' }
+    | {
+        readonly status: 'resolved';
+        readonly outcome: 'settled_measured' | 'not_sent';
+      }
+  > {
+    const state = await this.store.read();
+    const attempt = state.attempts.get(input.attemptId);
+    if (attempt === undefined) {
+      throw new LedgerError('NOT_FOUND', 'Attempt was not found', {
+        attemptId: input.attemptId,
+      });
+    }
+    if (
+      input.adapter.providerId !== attempt.provider.providerId ||
+      input.adapter.accountScope !== attempt.provider.accountScope
+    ) {
+      throw new LedgerError(
+        'RECONCILIATION_EVIDENCE_REQUIRED',
+        'Reconciler provider identity does not match the attempt',
+        { attemptId: input.attemptId },
+      );
+    }
+    if (!hasLookup(input.adapter)) return { status: 'manual_required' };
+
+    const result = await input.adapter.lookup({
+      attemptId: attempt.attemptId,
+      logicalKey: attempt.logicalKey,
+      lookupKey: attempt.provider.lookupKey,
+    });
+    const evidenceId = await this.recordEvidence({
+      attemptId: attempt.attemptId,
+      kind: 'provider_lookup',
+      provider: attempt.provider,
+      ...(result.kind === 'measured'
+        ? { measuredCostMicros: result.costMicros }
+        : {}),
+      reference: result.reference,
+      digest: createHash('sha256')
+        .update(JSON.stringify(result), 'utf8')
+        .digest('hex'),
+      recordedBy: `reconciler:${input.adapter.providerId}`,
+    });
+    if (result.kind === 'pending' || result.kind === 'unknown') {
+      return { status: result.kind };
+    }
+    if (result.kind === 'measured') {
+      await this.resolve({
+        attemptId: attempt.attemptId,
+        decision: {
+          outcome: 'settled_measured',
+          decidedBy: 'provider_lookup',
+          actor: `reconciler:${input.adapter.providerId}`,
+          rationale: 'Provider lookup returned measured usage',
+          evidenceIds: [evidenceId],
+          costMicros: result.costMicros,
+        },
+      });
+      return { status: 'resolved', outcome: 'settled_measured' };
+    }
+    await this.resolve({
+      attemptId: attempt.attemptId,
+      decision: {
+        outcome: 'not_sent',
+        decidedBy: 'provider_lookup',
+        actor: `reconciler:${input.adapter.providerId}`,
+        rationale: 'Provider lookup proved the request was not sent',
+        evidenceIds: [evidenceId],
+        costMicros: 0,
+      },
+    });
+    return { status: 'resolved', outcome: 'not_sent' };
+  }
+
+  public async authorizeAndReserveRetry(input: {
+    readonly attemptId: string;
+    readonly actor: string;
+    readonly rationale: string;
+    readonly evidenceIds: readonly string[];
+    readonly acceptPossibleDoubleCharge: true;
+    readonly reservation: {
+      readonly runId: string;
+      readonly estimatedCostMicros: number;
+      readonly provider: ProviderIdentity;
+      readonly policy: PolicySelection;
+    };
+  }): Promise<AttemptState> {
+    const parsed = z
+      .object({
+        attemptId: identifierSchema,
+        actor: identifierSchema,
+        rationale: z.string().min(1).max(2_000),
+        evidenceIds: z.array(identifierSchema).min(1),
+        acceptPossibleDoubleCharge: z.literal(true),
+        reservation: z
+          .object({
+            runId: identifierSchema,
+            estimatedCostMicros: moneyMicrosSchema,
+            provider: providerIdentitySchema,
+            policy: policySelectionSchema,
+          })
+          .strict(),
+      })
+      .strict()
+      .parse(input);
+
+    return this.store.transact(async (transaction) => {
+      const state = transaction.state;
+      const attempt = state.attempts.get(parsed.attemptId);
+      if (attempt === undefined) {
+        throw new LedgerError('NOT_FOUND', 'Attempt was not found', {
+          attemptId: parsed.attemptId,
+        });
+      }
+      if (attempt.status !== 'INCONCLUSIVE') {
+        throw new LedgerError(
+          'INVALID_TRANSITION',
+          'Possible-double-charge retry requires an inconclusive attempt',
+          { attemptId: attempt.attemptId, status: attempt.status },
+        );
+      }
+      const key = state.logicalKeys.get(attempt.logicalKey);
+      if (key?.latestAttemptNumber !== attempt.attemptNumber) {
+        throw new LedgerError(
+          'IDEMPOTENCY_CONFLICT',
+          'Retry authorization must target the latest attempt',
+          { attemptId: attempt.attemptId },
+        );
+      }
+      for (const evidenceId of parsed.evidenceIds) {
+        if (!state.evidence.has(evidenceId)) {
+          throw new LedgerError(
+            'RECONCILIATION_EVIDENCE_REQUIRED',
+            'Retry authorization cites evidence that is not recorded',
+            { evidenceId },
+          );
+        }
+      }
+      const policy = currentPolicy(state);
+      if (
+        parsed.reservation.policy.mode === 'exact' &&
+        parsed.reservation.policy.revision !== policy.revision
+      ) {
+        throw new LedgerError(
+          'POLICY_REVISION_MISMATCH',
+          'The requested cap-policy revision is no longer current',
+          {
+            requestedRevision: parsed.reservation.policy.revision,
+            currentRevision: policy.revision,
+          },
+        );
+      }
+      const now = this.#clock();
+      const expiryEvents = this.#expiryEvents(state, now);
+      const estimate = BigInt(parsed.reservation.estimatedCostMicros);
+      const runExposure = effectiveExposure(
+        state,
+        { runId: parsed.reservation.runId },
+        now.getTime(),
+      );
+      if (runExposure + estimate > BigInt(policy.runCapMicros)) {
+        throw new LedgerError('CAP_EXCEEDED', 'The per-run cap would be exceeded', {
+          dimension: 'run',
+        });
+      }
+      const utcDay = now.toISOString().slice(0, 10);
+      const dayExposure = effectiveExposure(state, { utcDay }, now.getTime());
+      if (dayExposure + estimate > BigInt(policy.dayCapMicros)) {
+        throw new LedgerError('CAP_EXCEEDED', 'The UTC-day cap would be exceeded', {
+          dimension: 'day',
+        });
+      }
+
+      const authorizationSequence = state.eventCount + expiryEvents.length + 1;
+      const nextAttemptId = this.#idFactory('att');
+      const retryEvent: UnhashedLedgerEvent = {
+        schemaVersion: 1,
+        sequence: authorizationSequence,
+        eventId: this.#idFactory('evt'),
+        type: 'retry_authorized',
+        recordedAt: now.toISOString(),
+        payload: {
+          attemptId: attempt.attemptId,
+          actor: parsed.actor,
+          rationale: parsed.rationale,
+          evidenceIds: parsed.evidenceIds,
+          acceptPossibleDoubleCharge: true,
+        },
+      };
+      const reservationEvent: UnhashedLedgerEvent = {
+        schemaVersion: 1,
+        sequence: authorizationSequence + 1,
+        eventId: this.#idFactory('evt'),
+        type: 'call_reserved',
+        recordedAt: now.toISOString(),
+        payload: {
+          attemptId: nextAttemptId,
+          attemptNumber: attempt.attemptNumber + 1,
+          logicalKey: attempt.logicalKey,
+          runId: parsed.reservation.runId,
+          estimatedCostMicros: parsed.reservation.estimatedCostMicros,
+          reservedAt: now.toISOString(),
+          expiresAt: new Date(
+            now.getTime() + policy.reservationTtlMs,
+          ).toISOString(),
+          policyRevision: policy.revision,
+          provider: parsed.reservation.provider,
+        },
+      };
+      await transaction.append([...expiryEvents, retryEvent, reservationEvent]);
+      const reserved = transaction.state.attempts.get(nextAttemptId);
+      if (reserved === undefined) {
+        throw new LedgerError('INTEGRITY_ERROR', 'Retry reservation did not replay');
+      }
+      return reserved;
     });
   }
 

@@ -123,6 +123,25 @@ async function readOwner(canonical: string): Promise<LockOwner> {
   return parsed.data;
 }
 
+async function readContendedOwner(canonical: string): Promise<LockOwner | undefined> {
+  try {
+    return await readOwner(canonical);
+  } catch (error) {
+    if (
+      !(error instanceof LedgerError) ||
+      (error.cause as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
+    ) {
+      throw error;
+    }
+    // A valid lock is published with owner metadata already present. Give a
+    // concurrently releasing owner one turn to finish its atomic rename;
+    // persistent ownerless canonical directories remain corruption.
+    await delay(1);
+    if (!(await pathExists(canonical))) return undefined;
+    return readOwner(canonical);
+  }
+}
+
 function randomDelay(minimum: number, maximum: number): number {
   return minimum + Math.floor(Math.random() * (maximum - minimum + 1));
 }
@@ -232,19 +251,34 @@ export async function acquireFileLock(
           token,
           async release(): Promise<void> {
             if (released) return;
-            const current = await readOwner(canonical);
-            if (current.token !== token) {
-              throw new LedgerError(
-                'LOCK_CORRUPT',
-                'Refusing to release a lock owned by another process',
-                { expectedToken: token, actualToken: current.token },
-              );
-            }
             const tombstone = join(
               directory,
               `.ledger.lock.release-${token}-${randomUUID()}`,
             );
-            await rename(canonical, tombstone);
+            const releaseDeadline = performance.now() + 1_000;
+            for (;;) {
+              const current = await readOwner(canonical);
+              if (current.token !== token) {
+                throw new LedgerError(
+                  'LOCK_CORRUPT',
+                  'Refusing to release a lock owned by another process',
+                  { expectedToken: token, actualToken: current.token },
+                );
+              }
+              try {
+                await rename(canonical, tombstone);
+                break;
+              } catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (
+                  (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') ||
+                  performance.now() >= releaseDeadline
+                ) {
+                  throw error;
+                }
+                await delay(randomDelay(1, 5));
+              }
+            }
             await rm(tombstone, { recursive: true });
             await syncDirectory(directory);
             released = true;
@@ -261,7 +295,8 @@ export async function acquireFileLock(
         if (!contended) throw error;
       }
 
-      const observed = await readOwner(canonical);
+      const observed = await readContendedOwner(canonical);
+      if (observed === undefined) continue;
       if (
         await tryReap(
           directory,

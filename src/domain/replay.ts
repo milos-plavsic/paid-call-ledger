@@ -50,12 +50,16 @@ export interface EvidenceState {
   readonly evidenceId: string;
   readonly attemptId?: string;
   readonly kind:
+    | 'provider_response'
     | 'late_response'
     | 'provider_lookup'
     | 'aggregate_usage'
     | 'operator_attestation'
     | 'transport_log';
   readonly measuredCostMicros?: number;
+  readonly provider?: ProviderIdentity;
+  readonly reference: string;
+  readonly digest: string;
 }
 
 export interface LedgerState {
@@ -184,6 +188,11 @@ function applyEvent(state: LedgerState, event: LedgerEvent, line: number): void 
           ? {}
           : { attemptId: event.payload.attemptId }),
         kind: event.payload.kind,
+        reference: event.payload.reference,
+        digest: event.payload.digest,
+        ...(event.payload.provider === undefined
+          ? {}
+          : { provider: event.payload.provider }),
         ...(event.payload.measuredCostMicros === undefined
           ? {}
           : { measuredCostMicros: event.payload.measuredCostMicros }),
