@@ -1,0 +1,314 @@
+import { LedgerError } from './errors.js';
+import {
+  GENESIS_HASH,
+  calculateEventHash,
+  withoutHash,
+} from './hash.js';
+import {
+  ledgerEventSchema,
+  type LedgerEvent,
+  type Policy,
+  type ProviderIdentity,
+  type ResolutionDecision,
+} from './schema.js';
+
+export type AttemptStatus =
+  | 'RESERVED'
+  | 'DISPATCHED'
+  | 'INCONCLUSIVE'
+  | 'SETTLED'
+  | 'EXPIRED';
+
+export interface AttemptState {
+  readonly attemptId: string;
+  readonly attemptNumber: number;
+  readonly logicalKey: string;
+  readonly runId: string;
+  readonly estimatedCostMicros: number;
+  readonly reservedAt: string;
+  readonly expiresAt: string;
+  readonly policyRevision: number;
+  readonly provider: ProviderIdentity;
+  status: AttemptStatus;
+  effectiveCostMicros: bigint;
+  decision?: ResolutionDecision;
+  retryAuthorized: boolean;
+}
+
+export type ReservationPermission =
+  | 'allowed_safe'
+  | 'allowed_authorized'
+  | 'blocked_active'
+  | 'blocked_charged';
+
+export interface LogicalKeyState {
+  latestAttemptNumber: number;
+  reservationPermission: ReservationPermission;
+}
+
+export interface EvidenceState {
+  readonly evidenceId: string;
+  readonly attemptId?: string;
+  readonly kind:
+    | 'late_response'
+    | 'provider_lookup'
+    | 'aggregate_usage'
+    | 'operator_attestation'
+    | 'transport_log';
+  readonly measuredCostMicros?: number;
+}
+
+export interface LedgerState {
+  ledgerId?: string;
+  currency?: string;
+  policy?: Policy;
+  readonly attempts: Map<string, AttemptState>;
+  readonly logicalKeys: Map<string, LogicalKeyState>;
+  readonly evidence: Map<string, EvidenceState>;
+  eventCount: number;
+  headHash: string;
+}
+
+function integrityError(message: string, line: number): LedgerError {
+  return new LedgerError('INTEGRITY_ERROR', message, { line });
+}
+
+function transitionError(
+  message: string,
+  line: number,
+  attemptId?: string,
+): LedgerError {
+  return new LedgerError('INVALID_TRANSITION', message, {
+    line,
+    ...(attemptId === undefined ? {} : { attemptId }),
+  });
+}
+
+function getAttempt(
+  state: LedgerState,
+  attemptId: string,
+  line: number,
+): AttemptState {
+  const attempt = state.attempts.get(attemptId);
+  if (attempt === undefined) {
+    throw transitionError('Event references an unknown attempt', line, attemptId);
+  }
+  return attempt;
+}
+
+function ensureStatus(
+  attempt: AttemptState,
+  allowed: AttemptStatus[],
+  line: number,
+): void {
+  if (!allowed.includes(attempt.status)) {
+    throw transitionError(
+      `Cannot transition attempt from ${attempt.status}`,
+      line,
+      attempt.attemptId,
+    );
+  }
+}
+
+function applyEvent(state: LedgerState, event: LedgerEvent, line: number): void {
+  switch (event.type) {
+    case 'ledger_initialized': {
+      if (line !== 1 || state.ledgerId !== undefined) {
+        throw transitionError('Ledger must be initialized exactly once at line 1', line);
+      }
+      state.ledgerId = event.payload.ledgerId;
+      state.currency = event.payload.currency;
+      return;
+    }
+    case 'policy_configured': {
+      if (state.ledgerId === undefined) {
+        throw transitionError('Ledger must be initialized first', line);
+      }
+      const expectedRevision = (state.policy?.revision ?? 0) + 1;
+      if (event.payload.revision !== expectedRevision) {
+        throw transitionError('Policy revision is not consecutive', line);
+      }
+      state.policy = event.payload;
+      return;
+    }
+    case 'call_reserved': {
+      if (state.attempts.has(event.payload.attemptId)) {
+        throw transitionError('Attempt identifier is duplicated', line, event.payload.attemptId);
+      }
+      const key = state.logicalKeys.get(event.payload.logicalKey);
+      if (
+        key !== undefined &&
+        key.reservationPermission !== 'allowed_safe' &&
+        key.reservationPermission !== 'allowed_authorized'
+      ) {
+        throw transitionError('Logical key is not eligible for another attempt', line);
+      }
+      const expectedAttempt = (key?.latestAttemptNumber ?? 0) + 1;
+      if (event.payload.attemptNumber !== expectedAttempt) {
+        throw transitionError('Attempt number is not consecutive', line, event.payload.attemptId);
+      }
+      state.attempts.set(event.payload.attemptId, {
+        ...event.payload,
+        status: 'RESERVED',
+        effectiveCostMicros: BigInt(event.payload.estimatedCostMicros),
+        retryAuthorized: false,
+      });
+      state.logicalKeys.set(event.payload.logicalKey, {
+        latestAttemptNumber: event.payload.attemptNumber,
+        reservationPermission: 'blocked_active',
+      });
+      return;
+    }
+    case 'call_dispatched': {
+      const attempt = getAttempt(state, event.payload.attemptId, line);
+      ensureStatus(attempt, ['RESERVED'], line);
+      attempt.status = 'DISPATCHED';
+      return;
+    }
+    case 'call_inconclusive': {
+      const attempt = getAttempt(state, event.payload.attemptId, line);
+      ensureStatus(attempt, ['DISPATCHED'], line);
+      attempt.status = 'INCONCLUSIVE';
+      return;
+    }
+    case 'evidence_recorded': {
+      if (state.evidence.has(event.payload.evidenceId)) {
+        throw transitionError('Evidence identifier is duplicated', line);
+      }
+      if (event.payload.attemptId !== undefined) {
+        getAttempt(state, event.payload.attemptId, line);
+      }
+      state.evidence.set(event.payload.evidenceId, {
+        evidenceId: event.payload.evidenceId,
+        ...(event.payload.attemptId === undefined
+          ? {}
+          : { attemptId: event.payload.attemptId }),
+        kind: event.payload.kind,
+        ...(event.payload.measuredCostMicros === undefined
+          ? {}
+          : { measuredCostMicros: event.payload.measuredCostMicros }),
+      });
+      return;
+    }
+    case 'call_resolved': {
+      const attempt = getAttempt(state, event.payload.attemptId, line);
+      const decision = event.payload.decision;
+      if (decision.outcome === 'not_sent') {
+        ensureStatus(attempt, ['RESERVED', 'DISPATCHED', 'INCONCLUSIVE'], line);
+      } else {
+        ensureStatus(attempt, ['DISPATCHED', 'INCONCLUSIVE'], line);
+      }
+      for (const evidenceId of decision.evidenceIds) {
+        if (!state.evidence.has(evidenceId)) {
+          throw transitionError(`Resolution evidence ${evidenceId} is missing`, line);
+        }
+      }
+      if (
+        decision.outcome === 'settled_assumed' &&
+        decision.costMicros !== attempt.estimatedCostMicros
+      ) {
+        throw transitionError('Assumed settlement must equal the reservation', line);
+      }
+      attempt.status = 'SETTLED';
+      attempt.decision = decision;
+      attempt.effectiveCostMicros =
+        decision.outcome === 'not_sent' ? 0n : BigInt(decision.costMicros);
+      state.logicalKeys.set(attempt.logicalKey, {
+        latestAttemptNumber: attempt.attemptNumber,
+        reservationPermission:
+          decision.outcome === 'not_sent' ? 'allowed_safe' : 'blocked_charged',
+      });
+      return;
+    }
+    case 'retry_authorized': {
+      const attempt = getAttempt(state, event.payload.attemptId, line);
+      ensureStatus(attempt, ['INCONCLUSIVE'], line);
+      if (attempt.retryAuthorized) {
+        throw transitionError('Retry is already authorized', line, attempt.attemptId);
+      }
+      for (const evidenceId of event.payload.evidenceIds) {
+        if (!state.evidence.has(evidenceId)) {
+          throw transitionError(`Retry evidence ${evidenceId} is missing`, line);
+        }
+      }
+      attempt.retryAuthorized = true;
+      state.logicalKeys.set(attempt.logicalKey, {
+        latestAttemptNumber: attempt.attemptNumber,
+        reservationPermission: 'allowed_authorized',
+      });
+      return;
+    }
+    case 'reservation_expired': {
+      const attempt = getAttempt(state, event.payload.attemptId, line);
+      ensureStatus(attempt, ['RESERVED'], line);
+      attempt.status = 'EXPIRED';
+      attempt.effectiveCostMicros = 0n;
+      state.logicalKeys.set(attempt.logicalKey, {
+        latestAttemptNumber: attempt.attemptNumber,
+        reservationPermission: 'allowed_safe',
+      });
+      return;
+    }
+    case 'storage_recovered':
+      return;
+  }
+}
+
+export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
+  const state: LedgerState = {
+    attempts: new Map(),
+    logicalKeys: new Map(),
+    evidence: new Map(),
+    eventCount: 0,
+    headHash: GENESIS_HASH,
+  };
+
+  let expectedPreviousHash = GENESIS_HASH;
+  for (const [index, raw] of input.entries()) {
+    const line = index + 1;
+    const parsed = ledgerEventSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw integrityError(`Line ${line} does not match the event schema`, line);
+    }
+    const event = parsed.data;
+    if (event.sequence !== line) {
+      throw integrityError(
+        `Line ${line} has sequence ${event.sequence}; expected ${line}`,
+        line,
+      );
+    }
+    if (event.previousHash !== expectedPreviousHash) {
+      throw integrityError(`Line ${line} has the wrong previous hash`, line);
+    }
+    const actualHash = calculateEventHash(withoutHash(event), event.previousHash);
+    if (actualHash !== event.hash) {
+      throw integrityError(`Line ${line} hash does not match its contents`, line);
+    }
+    applyEvent(state, event, line);
+    state.eventCount = line;
+    state.headHash = event.hash;
+    expectedPreviousHash = event.hash;
+  }
+
+  return state;
+}
+
+export function exposureFor(
+  state: LedgerState,
+  filter: { readonly runId?: string; readonly utcDay?: string } = {},
+): bigint {
+  let total = 0n;
+  for (const attempt of state.attempts.values()) {
+    if (filter.runId !== undefined && attempt.runId !== filter.runId) {
+      continue;
+    }
+    if (
+      filter.utcDay !== undefined &&
+      attempt.reservedAt.slice(0, 10) !== filter.utcDay
+    ) {
+      continue;
+    }
+    total += attempt.effectiveCostMicros;
+  }
+  return total;
+}
