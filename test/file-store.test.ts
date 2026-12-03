@@ -1,0 +1,317 @@
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { GENESIS_HASH } from '../src/domain/hash.js';
+import type { UnhashedLedgerEvent } from '../src/domain/schema.js';
+import { FileLedgerStore } from '../src/store/file-store.js';
+
+const cleanup: string[] = [];
+const recordedAt = '2026-12-03T10:00:00.000Z';
+
+async function tempDirectory(): Promise<string> {
+  const directory = join(
+    tmpdir(),
+    `paid-call-ledger-store-${process.pid}-${crypto.randomUUID()}`,
+  );
+  await mkdir(directory, { recursive: true });
+  cleanup.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    cleanup.splice(0).map((directory) =>
+      rm(directory, { recursive: true, force: true }),
+    ),
+  );
+});
+
+function initialization(sequence = 1): UnhashedLedgerEvent {
+  return {
+    schemaVersion: 1,
+    sequence,
+    eventId: `evt_${sequence}`,
+    type: 'ledger_initialized',
+    recordedAt,
+    payload: { ledgerId: 'ledger_1', currency: 'USD' },
+  };
+}
+
+function policy(sequence: number, revision: number): UnhashedLedgerEvent {
+  return {
+    schemaVersion: 1,
+    sequence,
+    eventId: `evt_${sequence}`,
+    type: 'policy_configured',
+    recordedAt,
+    payload: {
+      revision,
+      runCapMicros: 1_000,
+      dayCapMicros: 2_000,
+      reservationTtlMs: 60_000,
+    },
+  };
+}
+
+async function appendEvents(
+  store: FileLedgerStore,
+  events: UnhashedLedgerEvent[],
+): Promise<void> {
+  await store.transact(async (transaction) => {
+    await transaction.append(events);
+  });
+}
+
+describe('FileLedgerStore durability', () => {
+  it('durably appends and replays an event batch', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+
+    await appendEvents(store, [initialization(), policy(2, 1)]);
+
+    const state = await store.read();
+    expect(state.ledgerId).toBe('ledger_1');
+    expect(state.policy?.revision).toBe(1);
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 2,
+      checkpointLag: 0,
+    });
+  });
+
+  it('syncs the log before publishing the checkpoint', async () => {
+    const directory = await tempDirectory();
+    const stages: string[] = [];
+    const store = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        stages.push(stage);
+      },
+    });
+
+    await appendEvents(store, [initialization()]);
+
+    expect(stages).toEqual([
+      'after_log_write',
+      'after_log_sync',
+      'after_checkpoint_temp_sync',
+      'after_checkpoint_rename',
+    ]);
+  });
+
+  it.each([
+    'after_log_write',
+    'after_log_sync',
+    'after_checkpoint_temp_sync',
+    'after_checkpoint_rename',
+  ] as const)(
+    'recovers a child process killed at %s to a valid durable state',
+    async (stage) => {
+      const directory = await tempDirectory();
+      const tsxCli = fileURLToPath(
+        new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url),
+      );
+      const worker = fileURLToPath(
+        new URL('./fixtures/store-crash-worker.ts', import.meta.url),
+      );
+      const child = spawn(process.execPath, [tsxCli, worker, directory, stage], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', resolve);
+      });
+      expect(exitCode, stderr).toBe(91);
+
+      const recovered = new FileLedgerStore({
+        directory,
+        lockOptions: {
+          staleMs: 0,
+          timeoutMs: 2_000,
+          retryMinMs: 1,
+          retryMaxMs: 2,
+        },
+      });
+      expect((await recovered.read()).ledgerId).toBe('ledger_1');
+      await expect(recovered.verify()).resolves.toMatchObject({
+        ok: true,
+        lineCount: 1,
+        checkpointLag: 0,
+      });
+    },
+    10_000,
+  );
+
+  it('rolls a valid durable suffix forward after checkpoint publication fails', async () => {
+    const directory = await tempDirectory();
+    let crash = true;
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (crash && stage === 'after_log_sync') {
+          crash = false;
+          throw new Error('simulated crash');
+        }
+      },
+    });
+
+    await expect(appendEvents(crashing, [initialization()])).rejects.toThrow(
+      'simulated crash',
+    );
+    const recovered = new FileLedgerStore({ directory });
+    expect((await recovered.read()).ledgerId).toBe('ledger_1');
+    await expect(recovered.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 1,
+      checkpointLag: 0,
+    });
+  });
+
+  it('reports a partial suffix without repairing it during verify', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await appendEvents(store, [initialization()]);
+    await appendFile(join(directory, 'ledger.jsonl'), '{"partial":', 'utf8');
+
+    await expect(store.verify()).resolves.toEqual({
+      ok: false,
+      line: 2,
+      message: 'Line 2 is not newline-terminated',
+    });
+    expect(await readFile(join(directory, 'ledger.jsonl'), 'utf8')).toContain(
+      '{"partial":',
+    );
+  });
+
+  it('quarantines a partial uncommitted suffix and logs recovery before mutation', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({
+      directory,
+      clock: () => new Date(recordedAt),
+    });
+    await appendEvents(store, [initialization()]);
+    await appendFile(join(directory, 'ledger.jsonl'), '{"partial":', 'utf8');
+
+    await store.transact(async () => undefined);
+
+    const state = await store.read();
+    expect(state.eventCount).toBe(2);
+    const lines = (await readFile(join(directory, 'ledger.jsonl'), 'utf8'))
+      .trimEnd()
+      .split('\n');
+    expect(JSON.parse(lines[1] ?? '{}')).toMatchObject({
+      type: 'storage_recovered',
+      payload: { discardedBytes: 11 },
+    });
+    const quarantine = join(directory, 'quarantine');
+    expect(await readFile(join(quarantine, JSON.parse(lines[1] ?? '{}').payload.quarantineFile), 'utf8')).toBe(
+      '{"partial":',
+    );
+  });
+
+  it('fails when a nonempty log has no trusted checkpoint', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await appendEvents(store, [initialization()]);
+    await unlink(join(directory, 'head.json'));
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 1,
+    });
+    await expect(store.read()).rejects.toMatchObject({ code: 'INTEGRITY_ERROR' });
+  });
+
+  it('fails when the log is shorter than the trusted checkpoint', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await appendEvents(store, [initialization(), policy(2, 1)]);
+    const firstLine = (await readFile(join(directory, 'ledger.jsonl'), 'utf8')).split(
+      '\n',
+    )[0];
+    await writeFile(join(directory, 'ledger.jsonl'), `${firstLine}\n`, 'utf8');
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 2,
+    });
+  });
+
+  it('treats an empty new directory as a genesis checkpoint', async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await store.transact(async () => undefined);
+
+    expect(JSON.parse(await readFile(join(directory, 'head.json'), 'utf8'))).toEqual({
+      schemaVersion: 1,
+      sequence: 0,
+      headHash: GENESIS_HASH,
+    });
+  });
+});
+
+describe('FileLedgerStore verification', () => {
+  async function seeded(): Promise<{ directory: string; store: FileLedgerStore }> {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await appendEvents(store, [initialization(), policy(2, 1), policy(3, 2)]);
+    return { directory, store };
+  }
+
+  it('names the edited line', async () => {
+    const { directory, store } = await seeded();
+    const lines = (await readFile(join(directory, 'ledger.jsonl'), 'utf8')).split('\n');
+    const second = JSON.parse(lines[1] ?? '{}') as {
+      payload: { dayCapMicros: number };
+    };
+    second.payload.dayCapMicros = 99;
+    lines[1] = JSON.stringify(second);
+    await writeFile(join(directory, 'ledger.jsonl'), lines.join('\n'), 'utf8');
+
+    await expect(store.verify()).resolves.toMatchObject({ ok: false, line: 2 });
+  });
+
+  it('names an inserted line', async () => {
+    const { directory, store } = await seeded();
+    const lines = (await readFile(join(directory, 'ledger.jsonl'), 'utf8')).split('\n');
+    lines.splice(1, 0, lines[0] ?? '');
+    await writeFile(join(directory, 'ledger.jsonl'), lines.join('\n'), 'utf8');
+
+    await expect(store.verify()).resolves.toMatchObject({ ok: false, line: 2 });
+  });
+
+  it.each([
+    ['first', 0, 1],
+    ['interior', 1, 2],
+    ['final', 2, 3],
+  ] as const)('names a deleted %s line', async (_position, index, expectedLine) => {
+    const { directory, store } = await seeded();
+    const lines = (await readFile(join(directory, 'ledger.jsonl'), 'utf8'))
+      .trimEnd()
+      .split('\n');
+    lines.splice(index, 1);
+    await writeFile(join(directory, 'ledger.jsonl'), `${lines.join('\n')}\n`, 'utf8');
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: expectedLine,
+    });
+  });
+});

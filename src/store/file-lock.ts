@@ -1,0 +1,289 @@
+import { randomUUID } from 'node:crypto';
+import {
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+import { z } from 'zod';
+
+import { LedgerError } from '../domain/errors.js';
+
+const ownerSchema = z
+  .object({
+    pid: z.number().int().positive(),
+    token: z.string().regex(/^[A-Za-z0-9_-]+$/u),
+    acquiredAtMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+type LockOwner = z.infer<typeof ownerSchema>;
+
+export interface FileLockOptions {
+  readonly directory: string;
+  readonly timeoutMs?: number;
+  readonly staleMs?: number;
+  readonly retryMinMs?: number;
+  readonly retryMaxMs?: number;
+  readonly now?: () => number;
+  readonly pid?: number;
+  readonly isProcessAlive?: (pid: number) => boolean | undefined;
+}
+
+export interface FileLock {
+  readonly token: string;
+  release(): Promise<void>;
+}
+
+function defaultIsProcessAlive(pid: number): boolean | undefined {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    return undefined;
+  }
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  let handle;
+  try {
+    handle = await open(path, 'r');
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) {
+      throw error;
+    }
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function writeOwner(staging: string, owner: LockOwner): Promise<void> {
+  await mkdir(staging);
+  const ownerHandle = await open(join(staging, 'owner.json'), 'wx', 0o600);
+  try {
+    await ownerHandle.writeFile(`${JSON.stringify(owner)}\n`, 'utf8');
+    await ownerHandle.sync();
+  } finally {
+    await ownerHandle.close();
+  }
+  await syncDirectory(staging);
+}
+
+async function readOwner(canonical: string): Promise<LockOwner> {
+  let raw: string;
+  try {
+    raw = await readFile(join(canonical, 'owner.json'), 'utf8');
+  } catch (error) {
+    throw new LedgerError(
+      'LOCK_CORRUPT',
+      'The canonical lock has unreadable owner metadata',
+      { canonical },
+      { cause: error },
+    );
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch (error) {
+    throw new LedgerError(
+      'LOCK_CORRUPT',
+      'The canonical lock owner metadata is not valid JSON',
+      { canonical },
+      { cause: error },
+    );
+  }
+  const parsed = ownerSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new LedgerError(
+      'LOCK_CORRUPT',
+      'The canonical lock owner metadata has an invalid schema',
+      { canonical, issues: parsed.error.issues },
+    );
+  }
+  return parsed.data;
+}
+
+function randomDelay(minimum: number, maximum: number): number {
+  return minimum + Math.floor(Math.random() * (maximum - minimum + 1));
+}
+
+async function delay(milliseconds: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function tryReap(
+  directory: string,
+  canonical: string,
+  observed: LockOwner,
+  now: () => number,
+  staleMs: number,
+  isProcessAlive: (pid: number) => boolean | undefined,
+): Promise<boolean> {
+  if (now() - observed.acquiredAtMs < staleMs) return false;
+  const alive = isProcessAlive(observed.pid);
+  if (alive !== false) return false;
+
+  const reaper = join(directory, `.ledger.lock.reap-${observed.token}`);
+  try {
+    await mkdir(reaper);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new LedgerError(
+        'LOCK_CORRUPT',
+        'An abandoned token-specific reaper marker blocks safe recovery',
+        { reaper, token: observed.token },
+      );
+    }
+    throw error;
+  }
+
+  try {
+    const current = await readOwner(canonical);
+    if (current.token !== observed.token) return false;
+    if (now() - current.acquiredAtMs < staleMs || isProcessAlive(current.pid) !== false) {
+      return false;
+    }
+    const tombstone = join(
+      directory,
+      `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
+    );
+    try {
+      await rename(canonical, tombstone);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+    const moved = await readOwner(tombstone);
+    if (moved.token !== current.token) {
+      throw new LedgerError(
+        'LOCK_CORRUPT',
+        'Lock ownership changed during stale recovery',
+        { expectedToken: current.token, actualToken: moved.token },
+      );
+    }
+    await rm(tombstone, { recursive: true });
+    await syncDirectory(directory);
+    return true;
+  } finally {
+    await rm(reaper, { recursive: true, force: true });
+  }
+}
+
+export async function acquireFileLock(
+  options: FileLockOptions,
+): Promise<FileLock> {
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const staleMs = options.staleMs ?? 30_000;
+  const retryMinMs = options.retryMinMs ?? 5;
+  const retryMaxMs = options.retryMaxMs ?? 25;
+  if (timeoutMs < 0 || staleMs < 0 || retryMinMs < 0 || retryMaxMs < retryMinMs) {
+    throw new LedgerError('VALIDATION_ERROR', 'Invalid file-lock timing options');
+  }
+
+  const now = options.now ?? Date.now;
+  const pid = options.pid ?? process.pid;
+  const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const directory = options.directory;
+  const canonical = join(directory, '.ledger.lock');
+  const token = randomUUID();
+  const staging = join(directory, `.ledger.lock.stage-${token}`);
+  const owner: LockOwner = { pid, token, acquiredAtMs: now() };
+  const startedAt = performance.now();
+
+  await mkdir(directory, { recursive: true });
+  await writeOwner(staging, owner);
+
+  try {
+    for (;;) {
+      try {
+        await rename(staging, canonical);
+        await syncDirectory(directory);
+        const published = await readOwner(canonical);
+        if (published.token !== token) {
+          throw new LedgerError(
+            'LOCK_CORRUPT',
+            'Published lock ownership could not be verified',
+            { expectedToken: token, actualToken: published.token },
+          );
+        }
+
+        let released = false;
+        return {
+          token,
+          async release(): Promise<void> {
+            if (released) return;
+            const current = await readOwner(canonical);
+            if (current.token !== token) {
+              throw new LedgerError(
+                'LOCK_CORRUPT',
+                'Refusing to release a lock owned by another process',
+                { expectedToken: token, actualToken: current.token },
+              );
+            }
+            const tombstone = join(
+              directory,
+              `.ledger.lock.release-${token}-${randomUUID()}`,
+            );
+            await rename(canonical, tombstone);
+            await rm(tombstone, { recursive: true });
+            await syncDirectory(directory);
+            released = true;
+          },
+        };
+      } catch (error) {
+        if (error instanceof LedgerError) throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        const contended =
+          code === 'EEXIST' ||
+          code === 'ENOTEMPTY' ||
+          code === 'EPERM' ||
+          (await pathExists(canonical));
+        if (!contended) throw error;
+      }
+
+      const observed = await readOwner(canonical);
+      if (
+        await tryReap(
+          directory,
+          canonical,
+          observed,
+          now,
+          staleMs,
+          isProcessAlive,
+        )
+      ) {
+        continue;
+      }
+      if (performance.now() - startedAt >= timeoutMs) {
+        throw new LedgerError('LOCK_TIMEOUT', 'Timed out waiting for the ledger lock', {
+          directory,
+          ownerPid: observed.pid,
+        });
+      }
+      await delay(randomDelay(retryMinMs, retryMaxMs));
+    }
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+}

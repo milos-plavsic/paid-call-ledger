@@ -1,0 +1,149 @@
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { LedgerError } from '../src/domain/errors.js';
+import { acquireFileLock } from '../src/store/file-lock.js';
+
+const cleanup: string[] = [];
+
+async function tempDirectory(): Promise<string> {
+  const directory = join(
+    tmpdir(),
+    `paid-call-ledger-lock-${process.pid}-${crypto.randomUUID()}`,
+  );
+  await mkdir(directory, { recursive: true });
+  cleanup.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    cleanup.splice(0).map(async (directory) => {
+      await rm(directory, { recursive: true, force: true });
+    }),
+  );
+});
+
+describe('acquireFileLock', () => {
+  it('serializes contenders until the current owner releases', async () => {
+    const directory = await tempDirectory();
+    const first = await acquireFileLock({ directory });
+    let secondEntered = false;
+    const secondPromise = acquireFileLock({
+      directory,
+      timeoutMs: 1_000,
+      retryMinMs: 2,
+      retryMaxMs: 4,
+    }).then((lock) => {
+      secondEntered = true;
+      return lock;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(secondEntered).toBe(false);
+    await first.release();
+    const second = await secondPromise;
+    expect(secondEntered).toBe(true);
+    await second.release();
+  });
+
+  it('times out instead of entering an active critical section', async () => {
+    const directory = await tempDirectory();
+    const first = await acquireFileLock({ directory });
+
+    await expect(
+      acquireFileLock({
+        directory,
+        timeoutMs: 20,
+        retryMinMs: 2,
+        retryMaxMs: 3,
+      }),
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: 'LOCK_TIMEOUT' });
+    await first.release();
+  });
+
+  it('ignores staging debris left before lock publication', async () => {
+    const directory = await tempDirectory();
+    const staging = join(directory, '.ledger.lock.stage-abandoned');
+    await mkdir(staging);
+    await writeFile(
+      join(staging, 'owner.json'),
+      JSON.stringify({ pid: 999_999, token: 'abandoned', acquiredAtMs: 0 }),
+    );
+
+    const lock = await acquireFileLock({ directory });
+    expect(lock.token).not.toBe('abandoned');
+    await lock.release();
+  });
+
+  it('reclaims a stale lock only after proving its owner is absent', async () => {
+    const directory = await tempDirectory();
+    const canonical = join(directory, '.ledger.lock');
+    await mkdir(canonical);
+    await writeFile(
+      join(canonical, 'owner.json'),
+      JSON.stringify({ pid: 424_242, token: 'dead-owner', acquiredAtMs: 1_000 }),
+    );
+
+    const lock = await acquireFileLock({
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      isProcessAlive: () => false,
+    });
+    expect(lock.token).not.toBe('dead-owner');
+    await lock.release();
+  });
+
+  it('fails closed when canonical owner metadata is malformed', async () => {
+    const directory = await tempDirectory();
+    const canonical = join(directory, '.ledger.lock');
+    await mkdir(canonical);
+    await writeFile(join(canonical, 'owner.json'), '{not-json');
+
+    await expect(
+      acquireFileLock({ directory, timeoutMs: 20 }),
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: 'LOCK_CORRUPT' });
+  });
+
+  it('does not release a successor whose token replaced its ownership', async () => {
+    const directory = await tempDirectory();
+    const lock = await acquireFileLock({ directory });
+    const ownerPath = join(directory, '.ledger.lock', 'owner.json');
+    const owner = JSON.parse(await readFile(ownerPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    await writeFile(ownerPath, JSON.stringify({ ...owner, token: 'successor' }));
+
+    await expect(lock.release()).rejects.toMatchObject<Partial<LedgerError>>({
+      code: 'LOCK_CORRUPT',
+    });
+    expect(JSON.parse(await readFile(ownerPath, 'utf8'))).toMatchObject({
+      token: 'successor',
+    });
+  });
+
+  it('fails closed when a token-specific reaper marker is abandoned', async () => {
+    const directory = await tempDirectory();
+    const canonical = join(directory, '.ledger.lock');
+    await mkdir(canonical);
+    await writeFile(
+      join(canonical, 'owner.json'),
+      JSON.stringify({ pid: 424_242, token: 'dead-owner', acquiredAtMs: 1_000 }),
+    );
+    await mkdir(join(directory, '.ledger.lock.reap-dead-owner'));
+
+    await expect(
+      acquireFileLock({
+        directory,
+        now: () => 10_000,
+        staleMs: 1_000,
+        isProcessAlive: () => false,
+      }),
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: 'LOCK_CORRUPT' });
+  });
+});
