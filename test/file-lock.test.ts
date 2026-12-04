@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -230,6 +230,69 @@ describe("acquireFileLock", () => {
       retryMaxMs: 2,
       isProcessAlive: () => false,
     });
+    await recovered.release();
+  });
+
+  it("retries transient sharing violations while moving a stale lock", async () => {
+    const directory = await tempDirectory();
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: 1_000,
+      }),
+    );
+    let renameAttempts = 0;
+    const lock = await acquireFileLock({
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      isProcessAlive: (pid) => pid !== 424_242,
+      staleRename: async (source, target) => {
+        renameAttempts += 1;
+        if (renameAttempts <= 2) {
+          const error = new Error("sharing violation") as NodeJS.ErrnoException;
+          error.code = "EPERM";
+          throw error;
+        }
+        await rename(source, target);
+      },
+    });
+    expect(renameAttempts).toBe(3);
+    await lock.release();
+  });
+
+  it("relinquishes an aborted reaper generation for the next acquisition", async () => {
+    const directory = await tempDirectory();
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: 1_000,
+      }),
+    );
+    const options = {
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      isProcessAlive: (pid: number) => pid !== 424_242,
+    };
+    await expect(
+      acquireFileLock({
+        ...options,
+        staleRename: async () => {
+          const error = new Error(
+            "fatal rename error",
+          ) as NodeJS.ErrnoException;
+          error.code = "EIO";
+          throw error;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EIO" });
+
+    const recovered = await acquireFileLock(options);
     await recovered.release();
   });
 });

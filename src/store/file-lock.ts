@@ -39,6 +39,8 @@ export interface FileLockOptions {
   readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
   /** @internal Test hook for staging cleanup faults. */
   readonly stagingCleanup?: (path: string) => Promise<void>;
+  /** @internal Test hook for stale-lock rename faults. */
+  readonly staleRename?: (source: string, target: string) => Promise<void>;
 }
 
 export interface FileLock {
@@ -201,7 +203,24 @@ async function claimReaperGeneration(
     }
     const generation = await readOwner(generationPath);
     if (generation.token === owner.token) return true;
-    if (
+    const relinquishedPath = join(
+      directory,
+      `.ledger.lock.reap-${lockToken}-yield-${generation.token}`,
+    );
+    const relinquished = await pathExists(relinquishedPath);
+    if (relinquished) {
+      const yieldedOwner = await readOwner(relinquishedPath);
+      if (yieldedOwner.token !== generation.token) {
+        throw new LedgerError(
+          "LOCK_CORRUPT",
+          "A reaper relinquishment does not match its generation",
+          {
+            expectedToken: generation.token,
+            actualToken: yieldedOwner.token,
+          },
+        );
+      }
+    } else if (
       now() - generation.acquiredAtMs < staleMs ||
       isProcessAlive(generation.pid) !== false
     ) {
@@ -219,6 +238,55 @@ async function claimReaperGeneration(
   );
 }
 
+async function relinquishReaperGeneration(
+  directory: string,
+  lockToken: string,
+  owner: LockOwner,
+): Promise<void> {
+  const relinquishedPath = join(
+    directory,
+    `.ledger.lock.reap-${lockToken}-yield-${owner.token}`,
+  );
+  await publishReaperGeneration(directory, relinquishedPath, lockToken, owner);
+  const yieldedOwner = await readOwner(relinquishedPath);
+  if (yieldedOwner.token !== owner.token) {
+    throw new LedgerError(
+      "LOCK_CORRUPT",
+      "A reaper relinquishment conflicts with its generation",
+      { expectedToken: owner.token, actualToken: yieldedOwner.token },
+    );
+  }
+}
+
+async function moveStaleCanonical(
+  canonical: string,
+  tombstone: string,
+  expectedToken: string,
+  staleRename: (source: string, target: string) => Promise<void>,
+): Promise<boolean> {
+  const deadline = performance.now() + 1_000;
+  for (;;) {
+    try {
+      await staleRename(canonical, tombstone);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return false;
+      if (
+        process.platform !== "win32" ||
+        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
+        performance.now() >= deadline
+      ) {
+        throw error;
+      }
+      const current = await readContendedOwner(canonical);
+      if (current === undefined || current.token !== expectedToken)
+        return false;
+      await delay(randomDelay(1, 5));
+    }
+  }
+}
+
 async function tryReap(
   directory: string,
   canonical: string,
@@ -227,6 +295,7 @@ async function tryReap(
   now: () => number,
   staleMs: number,
   isProcessAlive: (pid: number) => boolean | undefined,
+  staleRename: (source: string, target: string) => Promise<void>,
 ): Promise<boolean> {
   if (now() - observed.acquiredAtMs < staleMs) return false;
   const alive = isProcessAlive(observed.pid);
@@ -250,18 +319,26 @@ async function tryReap(
     now() - current.acquiredAtMs < staleMs ||
     isProcessAlive(current.pid) !== false
   ) {
+    await relinquishReaperGeneration(directory, observed.token, reaperOwner);
     return false;
   }
   const tombstone = join(
     directory,
     `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
   );
+  let movedCanonical: boolean;
   try {
-    await rename(canonical, tombstone);
+    movedCanonical = await moveStaleCanonical(
+      canonical,
+      tombstone,
+      current.token,
+      staleRename,
+    );
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    await relinquishReaperGeneration(directory, observed.token, reaperOwner);
     throw error;
   }
+  if (!movedCanonical) return false;
   const moved = await readOwner(tombstone);
   if (moved.token !== current.token) {
     throw new LedgerError(
@@ -385,6 +462,7 @@ export async function acquireFileLock(
           now,
           staleMs,
           isProcessAlive,
+          options.staleRename ?? rename,
         )
       ) {
         continue;

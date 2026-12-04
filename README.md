@@ -148,7 +148,7 @@ The ledger directory contains:
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
 - `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
 - `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
-- `.ledger.lock.reap-*`: immutable internal stale-lock recovery generations. They are published from synced staging files and may remain after recovery; generations for old lock tokens are ignored by normal operation.
+- `.ledger.lock.reap-*`: immutable internal stale-lock recovery generations and relinquishment records. They are published from synced staging files and may remain after recovery; generations for old lock tokens are ignored by normal operation.
 - `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
