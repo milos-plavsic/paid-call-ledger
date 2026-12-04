@@ -75,6 +75,81 @@ async function appendEvents(
 }
 
 describe("FileLedgerStore durability", () => {
+  it("holds the lock for an admitted append when the callback rejects", async () => {
+    const directory = await tempDirectory();
+    let signalWriteStarted: (() => void) | undefined;
+    const writeStarted = new Promise<void>((resolve) => {
+      signalWriteStarted = resolve;
+    });
+    let releaseWrite: (() => void) | undefined;
+    const writeReleased = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const store = new FileLedgerStore({
+      directory,
+      faultInjector: async (stage) => {
+        if (stage === "after_log_write") {
+          signalWriteStarted?.();
+          await writeReleased;
+        }
+      },
+    });
+    const operation = store.transact(async (transaction) => {
+      void transaction.append([initialization()]).catch(() => undefined);
+      await writeStarted;
+      throw new Error("callback failed");
+    });
+    void operation.catch(() => undefined);
+    await writeStarted;
+
+    const peer = new FileLedgerStore({
+      directory,
+      lockOptions: { timeoutMs: 30, retryMinMs: 1, retryMaxMs: 2 },
+    });
+    await expect(peer.transact(async () => undefined)).rejects.toMatchObject({
+      code: "LOCK_TIMEOUT",
+    });
+    releaseWrite?.();
+    await expect(operation).rejects.toThrow("callback failed");
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 1,
+    });
+  });
+
+  it("poisons a transaction after an append fault", async () => {
+    const directory = await tempDirectory();
+    let fault = true;
+    const store = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (fault && stage === "after_log_sync") {
+          fault = false;
+          throw new Error("append fault");
+        }
+      },
+    });
+    await expect(
+      store.transact(async (transaction) => {
+        await expect(transaction.append([initialization()])).rejects.toThrow(
+          "append fault",
+        );
+        await expect(
+          transaction.append([initialization()]),
+        ).rejects.toMatchObject({
+          code: "INVALID_TRANSITION",
+        });
+      }),
+    ).rejects.toThrow("append fault");
+
+    const recovered = new FileLedgerStore({ directory });
+    await recovered.transact(async () => undefined);
+    await expect(recovered.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 1,
+    });
+  });
+
   it("durably appends and replays an event batch", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
@@ -266,6 +341,37 @@ describe("FileLedgerStore durability", () => {
     },
   );
 
+  it("validates a durable recovery event before changing the log", async () => {
+    const directory = await tempDirectory();
+    const seed = new FileLedgerStore({ directory });
+    await appendEvents(seed, [initialization()]);
+    await appendFile(join(directory, "ledger.jsonl"), '{"partial":', "utf8");
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_recovery_intent") throw new Error("crash");
+      },
+    });
+    await expect(crashing.transact(async () => undefined)).rejects.toThrow(
+      "crash",
+    );
+    const recoveryPath = join(directory, "recovery.json");
+    const intent = JSON.parse(await readFile(recoveryPath, "utf8")) as {
+      recovery: { hash: string };
+    };
+    intent.recovery.hash = "f".repeat(64);
+    await writeFile(recoveryPath, `${JSON.stringify(intent)}\n`, "utf8");
+    const before = await readFile(join(directory, "ledger.jsonl"));
+
+    const recovered = new FileLedgerStore({ directory });
+    await expect(
+      recovered.transact(async () => undefined),
+    ).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+    });
+    expect(await readFile(join(directory, "ledger.jsonl"))).toEqual(before);
+  });
+
   it("fails when a nonempty log has no trusted checkpoint", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
@@ -322,31 +428,59 @@ describe("FileLedgerStore verification", () => {
     return { directory, store };
   }
 
-  it("names the edited line", async () => {
-    const { directory, store } = await seeded();
-    const lines = (
-      await readFile(join(directory, "ledger.jsonl"), "utf8")
-    ).split("\n");
-    const second = JSON.parse(lines[1] ?? "{}") as {
-      payload: { dayCapMicros: number };
-    };
-    second.payload.dayCapMicros = 99;
-    lines[1] = JSON.stringify(second);
-    await writeFile(join(directory, "ledger.jsonl"), lines.join("\n"), "utf8");
+  it.each([
+    ["first", 0, 1],
+    ["interior", 1, 2],
+    ["final", 2, 3],
+  ] as const)(
+    "names an edited %s line",
+    async (_position, index, expectedLine) => {
+      const { directory, store } = await seeded();
+      const lines = (await readFile(join(directory, "ledger.jsonl"), "utf8"))
+        .trimEnd()
+        .split("\n");
+      const edited = JSON.parse(lines[index] ?? "{}") as {
+        payload: Record<string, unknown>;
+      };
+      edited.payload["tampered"] = true;
+      lines[index] = JSON.stringify(edited);
+      await writeFile(
+        join(directory, "ledger.jsonl"),
+        `${lines.join("\n")}\n`,
+        "utf8",
+      );
 
-    await expect(store.verify()).resolves.toMatchObject({ ok: false, line: 2 });
-  });
+      await expect(store.verify()).resolves.toMatchObject({
+        ok: false,
+        line: expectedLine,
+      });
+    },
+  );
 
-  it("names an inserted line", async () => {
-    const { directory, store } = await seeded();
-    const lines = (
-      await readFile(join(directory, "ledger.jsonl"), "utf8")
-    ).split("\n");
-    lines.splice(1, 0, lines[0] ?? "");
-    await writeFile(join(directory, "ledger.jsonl"), lines.join("\n"), "utf8");
+  it.each([
+    ["first", 0, 1, 1],
+    ["interior", 1, 0, 2],
+    ["final", 3, 0, 4],
+  ] as const)(
+    "names an inserted %s line",
+    async (_position, index, sourceIndex, expectedLine) => {
+      const { directory, store } = await seeded();
+      const lines = (await readFile(join(directory, "ledger.jsonl"), "utf8"))
+        .trimEnd()
+        .split("\n");
+      lines.splice(index, 0, lines[sourceIndex] ?? "");
+      await writeFile(
+        join(directory, "ledger.jsonl"),
+        `${lines.join("\n")}\n`,
+        "utf8",
+      );
 
-    await expect(store.verify()).resolves.toMatchObject({ ok: false, line: 2 });
-  });
+      await expect(store.verify()).resolves.toMatchObject({
+        ok: false,
+        line: expectedLine,
+      });
+    },
+  );
 
   it.each([
     ["first", 0, 1],

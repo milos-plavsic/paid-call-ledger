@@ -72,7 +72,38 @@ const evidenceInputSchema = z
     digest: z.string().regex(/^[a-f0-9]{64}$/u),
     recordedBy: identifierSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const providerResult =
+      value.kind === "provider_response" ||
+      value.kind === "late_response" ||
+      value.kind === "provider_lookup";
+    if (providerResult && value.verdict === undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["verdict"],
+        message: "Provider evidence requires its validated verdict",
+      });
+    }
+    if (!providerResult && value.verdict !== undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["verdict"],
+        message: "Only provider result evidence may carry a verdict",
+      });
+    }
+    if (
+      providerResult &&
+      value.verdict === "measured" &&
+      value.measuredCostMicros === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["measuredCostMicros"],
+        message: "Measured provider evidence requires measured cost",
+      });
+    }
+  });
 
 export type EvidenceInput = z.input<typeof evidenceInputSchema>;
 
@@ -620,6 +651,9 @@ export class PaidCallLedger {
             (parsed.decision.decidedBy === "provider_response" &&
               item.kind === "provider_response" &&
               item.verdict === "not_sent") ||
+            (parsed.decision.decidedBy === "late_response" &&
+              item.kind === "late_response" &&
+              item.verdict === "not_sent") ||
             (parsed.decision.decidedBy === "operator" &&
               (item.kind === "operator_attestation" ||
                 item.kind === "transport_log")),
@@ -714,6 +748,17 @@ export class PaidCallLedger {
         throw new LedgerError(
           "RECONCILIATION_EVIDENCE_REQUIRED",
           "Attempt provider identity changed during reconciliation",
+        );
+      }
+      if (current.status !== attempt.status) {
+        throw new LedgerError(
+          "INVALID_TRANSITION",
+          "Attempt state changed while provider reconciliation was in flight",
+          {
+            attemptId: current.attemptId,
+            observedStatus: attempt.status,
+            currentStatus: current.status,
+          },
         );
       }
       const events: UnhashedLedgerEvent[] = [];

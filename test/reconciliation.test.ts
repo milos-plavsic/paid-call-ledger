@@ -113,6 +113,76 @@ describe("evidence-backed reconciliation", () => {
     });
   });
 
+  it("rejects provider verdicts on operator transport evidence", async () => {
+    const attempt = await inconclusive("logical-transport-verdict");
+    await expect(
+      ledger.recordEvidence({
+        attemptId: attempt.attemptId,
+        kind: "transport_log",
+        provider: attempt.provider,
+        verdict: "pending",
+        reference: "transport-pending",
+        digest: digest("transport-pending"),
+        recordedBy: "operator:alice",
+      }),
+    ).rejects.toThrow("Only provider result evidence may carry a verdict");
+  });
+
+  it("rejects a stale lookup result when attempt state changes during lookup", async () => {
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-lookup-race",
+      runId: "run-1",
+      estimatedCostMicros: 30,
+      provider: {
+        providerId: "simulated",
+        accountScope: "tenant-a",
+        lookupKey: "lookup-race",
+      },
+      policy: { mode: "latest" },
+    });
+    let signalLookupStarted: (() => void) | undefined;
+    const lookupStarted = new Promise<void>((resolve) => {
+      signalLookupStarted = resolve;
+    });
+    let returnLookup: (() => void) | undefined;
+    const lookupReleased = new Promise<void>((resolve) => {
+      returnLookup = resolve;
+    });
+    const adapter = {
+      providerId: "simulated",
+      accountScope: "tenant-a",
+      lookupKeyFor: () => "unused",
+      call: async () => ({
+        kind: "not_sent" as const,
+        reference: "unused",
+        reason: "unused",
+      }),
+      lookup: async () => {
+        signalLookupStarted?.();
+        await lookupReleased;
+        return { kind: "not_sent" as const, reference: "lookup-not-sent" };
+      },
+    };
+    const reconciliation = ledger.reconcileWith({
+      attemptId: attempt.attemptId,
+      adapter,
+    });
+    void reconciliation.catch(() => undefined);
+    await lookupStarted;
+    await ledger.markDispatched({ attemptId: attempt.attemptId });
+    returnLookup?.();
+
+    await expect(reconciliation).rejects.toMatchObject({
+      code: "INVALID_TRANSITION",
+    });
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId),
+    ).toMatchObject({
+      status: "DISPATCHED",
+      effectiveCostMicros: 30n,
+    });
+  });
+
   it("settles assumed only at the reservation and remains charged", async () => {
     const attempt = await inconclusive();
     await ledger.recordEvidence({
@@ -212,6 +282,7 @@ describe("evidence-backed reconciliation", () => {
       kind: "provider_lookup",
       provider: { ...attempt.provider, accountScope: "tenant-b" },
       measuredCostMicros: 50,
+      verdict: "measured",
       reference: "lookup-result",
       digest: digest("lookup"),
       recordedBy: "reconciler",

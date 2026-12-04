@@ -56,9 +56,9 @@ export interface EvidenceState {
 }
 
 function recomputeLogicalKey(state: LedgerState, logicalKey: string): void {
-  const attempts = [...state.attempts.values()].filter(
-    (attempt) => attempt.logicalKey === logicalKey,
-  );
+  const attempts = (state.attemptIdsByLogicalKey.get(logicalKey) ?? [])
+    .map((attemptId) => state.attempts.get(attemptId))
+    .filter((attempt): attempt is AttemptState => attempt !== undefined);
   if (attempts.length === 0) return;
   const latestAttemptNumber = Math.max(
     ...attempts.map((attempt) => attempt.attemptNumber),
@@ -101,6 +101,7 @@ export interface LedgerState {
   currency?: string;
   policy?: Policy;
   readonly attempts: Map<string, AttemptState>;
+  readonly attemptIdsByLogicalKey: Map<string, string[]>;
   readonly logicalKeys: Map<string, LogicalKeyState>;
   readonly evidence: Map<string, EvidenceState>;
   eventCount: number;
@@ -210,6 +211,16 @@ function applyEvent(
         effectiveCostMicros: BigInt(event.payload.estimatedCostMicros),
         retryAuthorized: false,
       });
+      const attemptIds = state.attemptIdsByLogicalKey.get(
+        event.payload.logicalKey,
+      );
+      if (attemptIds === undefined) {
+        state.attemptIdsByLogicalKey.set(event.payload.logicalKey, [
+          event.payload.attemptId,
+        ]);
+      } else {
+        attemptIds.push(event.payload.attemptId);
+      }
       if (key?.reservationPermission === "allowed_authorized") {
         const authorized = [...state.attempts.values()]
           .filter(
@@ -286,6 +297,47 @@ function applyEvent(
           );
         }
       }
+      const evidence = decision.evidenceIds.map((evidenceId) => {
+        const item = state.evidence.get(evidenceId);
+        if (item === undefined) {
+          throw transitionError(
+            `Resolution evidence ${evidenceId} is missing`,
+            line,
+          );
+        }
+        if (
+          decision.outcome !== "settled_assumed" &&
+          (item.attemptId !== attempt.attemptId ||
+            item.provider === undefined ||
+            item.provider.providerId !== attempt.provider.providerId ||
+            item.provider.accountScope !== attempt.provider.accountScope ||
+            item.provider.lookupKey !== attempt.provider.lookupKey)
+        ) {
+          throw transitionError(
+            `Resolution evidence ${evidenceId} is not bound to the attempt`,
+            line,
+            attempt.attemptId,
+          );
+        }
+        return item;
+      });
+      if (decision.outcome === "settled_measured") {
+        const measured = evidence.some(
+          (item) =>
+            (item.kind === "provider_response" ||
+              item.kind === "late_response" ||
+              item.kind === "provider_lookup") &&
+            item.verdict === "measured" &&
+            item.measuredCostMicros === decision.costMicros,
+        );
+        if (!measured) {
+          throw transitionError(
+            "Measured settlement lacks matching usage evidence",
+            line,
+            attempt.attemptId,
+          );
+        }
+      }
       if (
         decision.outcome === "settled_assumed" &&
         decision.costMicros !== attempt.estimatedCostMicros
@@ -294,6 +346,30 @@ function applyEvent(
           "Assumed settlement must equal the reservation",
           line,
         );
+      }
+      if (decision.outcome === "not_sent") {
+        const supportsNotSent = evidence.some(
+          (item) =>
+            (decision.decidedBy === "provider_lookup" &&
+              item.kind === "provider_lookup" &&
+              item.verdict === "not_sent") ||
+            (decision.decidedBy === "provider_response" &&
+              item.kind === "provider_response" &&
+              item.verdict === "not_sent") ||
+            (decision.decidedBy === "late_response" &&
+              item.kind === "late_response" &&
+              item.verdict === "not_sent") ||
+            (decision.decidedBy === "operator" &&
+              (item.kind === "operator_attestation" ||
+                item.kind === "transport_log")),
+        );
+        if (!supportsNotSent) {
+          throw transitionError(
+            "Not-sent resolution lacks compatible evidence",
+            line,
+            attempt.attemptId,
+          );
+        }
       }
       attempt.status = "SETTLED";
       attempt.decision = decision;
@@ -340,6 +416,7 @@ function applyEvent(
 export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
   const state: LedgerState = {
     attempts: new Map(),
+    attemptIdsByLogicalKey: new Map(),
     logicalKeys: new Map(),
     evidence: new Map(),
     eventCount: 0,

@@ -1,13 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import {
-  access,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,24 +55,6 @@ async function waitForFile(path: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
   }
-}
-
-async function waitForLockContenders(
-  directory: string,
-  expectedCount: number,
-): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    if (
-      (await readdir(directory)).filter((name) =>
-        name.startsWith(".ledger.lock.stage-"),
-      ).length >= expectedCount
-    ) {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("reservation never reached the ledger lock");
 }
 
 afterEach(async () => {
@@ -362,13 +337,23 @@ describe("requested acceptance guarantees", () => {
       const directory = await tempDirectory(`policy-${mode}`);
       await initialize(directory, { runCapMicros: 100, dayCapMicros: 100 });
       const holder = await acquireFileLock({ directory });
+      let signalContended: (() => void) | undefined;
+      const contended = new Promise<void>((resolve) => {
+        signalContended = resolve;
+      });
+      let permitRetry: (() => void) | undefined;
+      const retryPermitted = new Promise<void>((resolve) => {
+        permitRetry = resolve;
+      });
       const waiting = new PaidCallLedger({
         store: new FileLedgerStore({
           directory,
           lockOptions: {
-            retryMinMs: 200,
-            retryMaxMs: 200,
             timeoutMs: 2_000,
+            contentionWait: async () => {
+              signalContended?.();
+              await retryPermitted;
+            },
           },
         }),
       });
@@ -386,7 +371,7 @@ describe("requested acceptance guarantees", () => {
             ? { mode: "exact", revision: 1 }
             : { mode: "latest" },
       });
-      await waitForLockContenders(directory, 1);
+      await contended;
       const changer = new PaidCallLedger({
         store: new FileLedgerStore({
           directory,
@@ -398,9 +383,9 @@ describe("requested acceptance guarantees", () => {
         dayCapMicros: 200,
         reservationTtlMs: 60_000,
       });
-      await waitForLockContenders(directory, 2);
       await holder.release();
       await change;
+      permitRetry?.();
       if (succeeds) {
         await expect(reservation).resolves.toMatchObject({ policyRevision: 2 });
       } else {

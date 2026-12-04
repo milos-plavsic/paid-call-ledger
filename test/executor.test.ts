@@ -200,3 +200,39 @@ it("reports a background late-settlement failure without an unhandled rejection"
 
   await expect(reported).resolves.toBe(expected);
 });
+
+it("settles a late proven pre-send failure as not_sent", async () => {
+  const ledger = await ledgerForTest();
+  const result = await executePaidCall({
+    ledger,
+    adapter: {
+      providerId: "simulated",
+      accountScope: "tenant-a",
+      lookupKeyFor: ({ attemptToken }) => attemptToken,
+      call: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return {
+          kind: "not_sent" as const,
+          reference: "late-not-sent",
+          reason: "Transport proved no request left",
+        };
+      },
+    },
+    logicalKey: "logical-late-not-sent",
+    runId: "run-1",
+    request: { prompt: "hello" },
+    estimatedCostMicros: 100,
+    policy: { mode: "latest" },
+    timeoutMs: 5,
+  });
+  expect(result.status).toBe("inconclusive");
+  await waitFor(
+    async () =>
+      (await ledger.status()).attempts.get(result.attemptId)?.status ===
+      "SETTLED",
+  );
+  expect((await ledger.status()).attempts.get(result.attemptId)).toMatchObject({
+    effectiveCostMicros: 0n,
+    decision: { outcome: "not_sent", decidedBy: "late_response" },
+  });
+});

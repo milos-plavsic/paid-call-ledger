@@ -93,7 +93,7 @@ async function settleProviderResult<Response>(
       attemptId,
       decision: {
         outcome: "not_sent",
-        decidedBy: "provider_response",
+        decidedBy: late ? "late_response" : "provider_response",
         actor: `adapter:${provider.providerId}`,
         rationale: result.reason,
         evidenceIds: [evidenceId],

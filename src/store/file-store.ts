@@ -66,6 +66,8 @@ export interface FileLedgerLockOptions {
   readonly staleMs?: number;
   readonly retryMinMs?: number;
   readonly retryMaxMs?: number;
+  /** @internal Test hook for deterministic contention scheduling. */
+  readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
 }
 
 export interface FileLedgerStoreOptions {
@@ -326,6 +328,21 @@ export class FileLedgerStore implements LedgerStore {
     const parsed = parseCompleteLines(buffer, checkpoint.sequence);
     this.#validateCheckpoint(parsed, checkpoint);
 
+    const intendedPrefix = parsed.events.slice(0, intent.checkpoint.sequence);
+    const intendedPrefixState = replayEvents(intendedPrefix);
+    if (
+      intendedPrefixState.eventCount !== intent.checkpoint.sequence ||
+      intendedPrefixState.headHash !== intent.checkpoint.headHash ||
+      intent.recovery.type !== "storage_recovered"
+    ) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The recovery intent is not anchored to the trusted log prefix",
+        { line: Math.max(1, intent.checkpoint.sequence) },
+      );
+    }
+    const intendedState = replayEvents([...intendedPrefix, intent.recovery]);
+
     if (checkpoint.sequence === intent.recovery.sequence) {
       const committed = parsed.events[checkpoint.sequence - 1];
       if (committed?.hash !== intent.recovery.hash) {
@@ -374,11 +391,7 @@ export class FileLedgerStore implements LedgerStore {
         await log.close();
       }
     }
-    const recoveredState = replayEvents([
-      ...parsed.events.slice(0, intent.checkpoint.sequence),
-      intent.recovery,
-    ]);
-    await this.#writeCheckpoint(checkpointFor(recoveredState), false);
+    await this.#writeCheckpoint(checkpointFor(intendedState), false);
     await this.#clearRecoveryIntent();
   }
 
@@ -564,6 +577,8 @@ export class FileLedgerStore implements LedgerStore {
     try {
       const loaded = await this.#loadForMutation();
       let active = true;
+      let poisoned = false;
+      let poisonError: unknown;
       let inFlight: Promise<readonly LedgerEvent[]> | undefined;
       const transaction: LedgerTransaction = {
         get state() {
@@ -575,6 +590,14 @@ export class FileLedgerStore implements LedgerStore {
               new LedgerError(
                 "INVALID_TRANSITION",
                 "The ledger transaction is no longer active",
+              ),
+            );
+          }
+          if (poisoned) {
+            return Promise.reject(
+              new LedgerError(
+                "INVALID_TRANSITION",
+                "The ledger transaction is unusable after an append failure",
               ),
             );
           }
@@ -603,21 +626,45 @@ export class FileLedgerStore implements LedgerStore {
             loaded.state = candidateState;
             return hashed;
           })();
-          inFlight = work;
-          void work.then(
-            () => {
-              if (inFlight === work) inFlight = undefined;
+          const tracked = work.then(
+            (events) => {
+              if (inFlight === tracked) inFlight = undefined;
+              return events;
             },
-            () => {
-              if (inFlight === work) inFlight = undefined;
+            (error: unknown) => {
+              poisoned = true;
+              poisonError = error;
+              if (inFlight === tracked) inFlight = undefined;
+              throw error;
             },
           );
-          return work;
+          inFlight = tracked;
+          return tracked;
         },
       };
       try {
-        const result = await operation(transaction);
-        if (inFlight !== undefined) await inFlight;
+        let result!: T;
+        let operationError: unknown;
+        let operationFailed = false;
+        try {
+          result = await operation(transaction);
+        } catch (error) {
+          operationFailed = true;
+          operationError = error;
+        }
+        active = false;
+        const admitted = inFlight;
+        let appendError: unknown;
+        if (admitted !== undefined) {
+          try {
+            await admitted;
+          } catch (error) {
+            appendError = error;
+          }
+        }
+        if (operationFailed) throw operationError;
+        if (appendError !== undefined) throw appendError;
+        if (poisoned) throw poisonError;
         return result;
       } finally {
         active = false;

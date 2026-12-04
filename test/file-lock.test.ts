@@ -100,6 +100,48 @@ describe("acquireFileLock", () => {
     await lock.release();
   });
 
+  it("serializes two contenders racing to reap the same stale owner", async () => {
+    const directory = await tempDirectory();
+    const canonical = join(directory, ".ledger.lock");
+    await writeFile(
+      canonical,
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: 1_000,
+      }),
+    );
+    const options = {
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      timeoutMs: 1_000,
+      retryMinMs: 1,
+      retryMaxMs: 2,
+      isProcessAlive: (pid: number) => pid !== 424_242,
+    };
+    const firstPromise = acquireFileLock(options).then((lock) => ({
+      contender: "first" as const,
+      lock,
+    }));
+    const secondPromise = acquireFileLock(options).then((lock) => ({
+      contender: "second" as const,
+      lock,
+    }));
+    const winner = await Promise.race([firstPromise, secondPromise]);
+    let secondEntered = false;
+    const remaining = (
+      winner.contender === "first" ? secondPromise : firstPromise
+    ).then(({ lock }) => {
+      secondEntered = true;
+      return lock;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(secondEntered).toBe(false);
+    await winner.lock.release();
+    await (await remaining).release();
+  });
+
   it("fails closed when canonical owner metadata is malformed", async () => {
     const directory = await tempDirectory();
     const canonical = join(directory, ".ledger.lock");
@@ -158,8 +200,11 @@ describe("acquireFileLock", () => {
         directory,
         now: () => 10_000,
         staleMs: 1_000,
+        timeoutMs: 20,
+        retryMinMs: 1,
+        retryMaxMs: 2,
         isProcessAlive: () => false,
       }),
-    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_TIMEOUT" });
   });
 });

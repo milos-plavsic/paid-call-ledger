@@ -35,6 +35,8 @@ export interface FileLockOptions {
   readonly now?: () => number;
   readonly pid?: number;
   readonly isProcessAlive?: (pid: number) => boolean | undefined;
+  /** @internal Test hook for deterministic contention scheduling. */
+  readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
 }
 
 export interface FileLock {
@@ -172,11 +174,7 @@ async function tryReap(
     await mkdir(reaper);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new LedgerError(
-        "LOCK_CORRUPT",
-        "An abandoned token-specific reaper marker blocks safe recovery",
-        { reaper, token: observed.token },
-      );
+      return false;
     }
     throw error;
   }
@@ -336,7 +334,9 @@ export async function acquireFileLock(
           },
         );
       }
-      await delay(randomDelay(retryMinMs, retryMaxMs));
+      await (options.contentionWait ?? delay)(
+        randomDelay(retryMinMs, retryMaxMs),
+      );
     }
   } catch (error) {
     await rm(staging, { force: true });

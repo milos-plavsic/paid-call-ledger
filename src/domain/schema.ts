@@ -74,7 +74,12 @@ export const resolutionDecisionSchema = z.discriminatedUnion("outcome", [
   z
     .object({
       outcome: z.literal("not_sent"),
-      decidedBy: z.enum(["provider_response", "provider_lookup", "operator"]),
+      decidedBy: z.enum([
+        "provider_response",
+        "late_response",
+        "provider_lookup",
+        "operator",
+      ]),
       actor: identifierSchema,
       rationale: z.string().min(1).max(2_000),
       evidenceIds: z.array(identifierSchema).min(1),
@@ -129,7 +134,38 @@ const basePayloads = {
       digest: hashSchema,
       recordedBy: identifierSchema,
     })
-    .strict(),
+    .strict()
+    .superRefine((value, context) => {
+      const providerResult =
+        value.kind === "provider_response" ||
+        value.kind === "late_response" ||
+        value.kind === "provider_lookup";
+      if (providerResult && value.verdict === undefined) {
+        context.addIssue({
+          code: "custom",
+          path: ["verdict"],
+          message: "Provider evidence requires its validated verdict",
+        });
+      }
+      if (!providerResult && value.verdict !== undefined) {
+        context.addIssue({
+          code: "custom",
+          path: ["verdict"],
+          message: "Only provider result evidence may carry a verdict",
+        });
+      }
+      if (
+        providerResult &&
+        value.verdict === "measured" &&
+        value.measuredCostMicros === undefined
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["measuredCostMicros"],
+          message: "Measured provider evidence requires measured cost",
+        });
+      }
+    }),
   call_resolved: z
     .object({
       attemptId: identifierSchema,

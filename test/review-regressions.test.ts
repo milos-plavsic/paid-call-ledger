@@ -316,6 +316,7 @@ describe("independent-review financial regressions", () => {
     const attempt = await makeInconclusive(ledger, "logical-unbound");
     const evidenceId = await ledger.recordEvidence({
       kind: "provider_lookup",
+      verdict: "not_sent",
       reference: "unbound-lookup",
       digest: "d".repeat(64),
       recordedBy: "reconciler",
