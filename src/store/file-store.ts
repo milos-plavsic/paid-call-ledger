@@ -976,7 +976,19 @@ export class FileLedgerStore implements LedgerStore {
     const snapshot = await this.#captureInspectionSnapshot();
     const logExists = snapshot.log !== undefined;
     const checkpointExists = snapshot.checkpoint !== undefined;
-    if (!logExists && !checkpointExists) return replayEvents([]);
+    if (!logExists && !checkpointExists) {
+      if (
+        snapshot.appendIntent !== undefined ||
+        snapshot.recoveryIntent !== undefined
+      ) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "Ledger data files are missing while a durable intent survives",
+          { line: 1 },
+        );
+      }
+      return replayEvents([]);
+    }
     if (snapshot.recoveryIntent !== undefined) {
       throw new LedgerError(
         "INTEGRITY_ERROR",
@@ -1078,6 +1090,17 @@ export class FileLedgerStore implements LedgerStore {
       const logExists = snapshot.log !== undefined;
       const checkpointExists = snapshot.checkpoint !== undefined;
       if (!logExists && !checkpointExists) {
+        if (
+          snapshot.appendIntent !== undefined ||
+          snapshot.recoveryIntent !== undefined
+        ) {
+          return {
+            ok: false,
+            line: 1,
+            message:
+              "Ledger data files are missing while a durable intent survives",
+          };
+        }
         return {
           ok: true,
           lineCount: 0,
@@ -1087,20 +1110,6 @@ export class FileLedgerStore implements LedgerStore {
       }
       if (!logExists) {
         return { ok: false, line: 1, message: "The event log is missing" };
-      }
-      if (snapshot.recoveryIntent !== undefined) {
-        return {
-          ok: false,
-          line: 1,
-          message: "A durable storage recovery is incomplete",
-        };
-      }
-      if (snapshot.appendIntent !== undefined) {
-        return {
-          ok: false,
-          line: 1,
-          message: "A durable append is incomplete",
-        };
       }
       const buffer = snapshot.log;
       if (!checkpointExists) {
@@ -1116,6 +1125,20 @@ export class FileLedgerStore implements LedgerStore {
       const checkpoint = this.#parseCheckpoint(snapshot.checkpoint);
       const parsed = parseCompleteLines(buffer, checkpoint.sequence);
       this.#validateCheckpoint(parsed, checkpoint);
+      if (snapshot.recoveryIntent !== undefined) {
+        return {
+          ok: false,
+          line: 1,
+          message: "A durable storage recovery is incomplete",
+        };
+      }
+      if (snapshot.appendIntent !== undefined) {
+        return {
+          ok: false,
+          line: 1,
+          message: "A durable append is incomplete",
+        };
+      }
       if (parsed.state.eventCount > checkpoint.sequence) {
         return {
           ok: false,

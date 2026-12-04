@@ -1,4 +1,11 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -338,6 +345,46 @@ describe("acquireFileLock", () => {
         },
       }),
     ).rejects.toMatchObject({ code: "EBUSY" });
+    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    await recovered.release();
+  });
+
+  it("does not delete a successor after post-publication ownership changes", async () => {
+    const directory = await tempDirectory();
+    let successor: Awaited<ReturnType<typeof acquireFileLock>> | undefined;
+    await expect(
+      acquireFileLock({
+        directory,
+        afterCanonicalPublish: async () => {
+          await unlink(join(directory, ".ledger.lock"));
+          successor = await acquireFileLock({ directory });
+        },
+      }),
+    ).rejects.toMatchObject({ code: "LOCK_CORRUPT" });
+    if (successor === undefined) throw new Error("successor was not acquired");
+
+    await expect(
+      acquireFileLock({ directory, timeoutMs: 20 }),
+    ).rejects.toMatchObject({ code: "LOCK_TIMEOUT" });
+    await successor.release();
+  });
+
+  it("retries a transient owner read while releasing", async () => {
+    const directory = await tempDirectory();
+    let failRead = false;
+    const lock = await acquireFileLock({
+      directory,
+      ownerReadFault: () => {
+        if (!failRead) return;
+        failRead = false;
+        const error = new Error("sharing violation") as NodeJS.ErrnoException;
+        error.code = "EBUSY";
+        throw error;
+      },
+    });
+    failRead = true;
+    await lock.release();
+
     const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
     await recovered.release();
   });

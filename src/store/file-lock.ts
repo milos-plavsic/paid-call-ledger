@@ -45,6 +45,8 @@ export interface FileLockOptions {
   readonly afterReaperPublish?: () => Promise<void>;
   /** @internal Test hook for failures after canonical lock publication. */
   readonly afterCanonicalPublish?: () => Promise<void>;
+  /** @internal Test hook for transient owner-read faults. */
+  readonly ownerReadFault?: () => void | Promise<void>;
 }
 
 export interface FileLock {
@@ -154,6 +156,32 @@ async function readContendedOwner(
     await delay(1);
     if (!(await pathExists(canonical))) return undefined;
     return readOwner(canonical);
+  }
+}
+
+async function readOwnerWithRetry(
+  path: string,
+  ownerReadFault?: () => void | Promise<void>,
+): Promise<LockOwner> {
+  const deadline = performance.now() + 1_000;
+  for (;;) {
+    try {
+      await ownerReadFault?.();
+      return await readOwner(path);
+    } catch (error) {
+      const underlying =
+        error instanceof LedgerError && error.cause !== undefined
+          ? error.cause
+          : error;
+      const code = (underlying as NodeJS.ErrnoException).code;
+      if (
+        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
+        performance.now() >= deadline
+      ) {
+        throw error;
+      }
+      await delay(randomDelay(1, 5));
+    }
   }
 }
 
@@ -280,7 +308,6 @@ async function moveStaleCanonical(
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") return false;
       if (
-        process.platform !== "win32" ||
         (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
         performance.now() >= deadline
       ) {
@@ -294,6 +321,75 @@ async function moveStaleCanonical(
   }
 }
 
+async function moveOwnedCanonical(
+  directory: string,
+  canonical: string,
+  token: string,
+  operation: "release" | "failed-publication",
+  ownerReadFault?: () => void | Promise<void>,
+): Promise<string | undefined> {
+  const missingCanonical = (): undefined => {
+    if (operation === "release") {
+      throw new LedgerError(
+        "LOCK_CORRUPT",
+        "The canonical lock disappeared before its owner released it",
+        { expectedToken: token },
+      );
+    }
+    return undefined;
+  };
+  const tombstone = join(
+    directory,
+    `.ledger.lock.${operation}-${token}-${randomUUID()}`,
+  );
+  const deadline = performance.now() + 1_000;
+  for (;;) {
+    let current: LockOwner;
+    try {
+      current = await readOwnerWithRetry(canonical, ownerReadFault);
+    } catch (error) {
+      if (
+        error instanceof LedgerError &&
+        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+      ) {
+        return missingCanonical();
+      }
+      throw error;
+    }
+    if (current.token !== token) {
+      if (operation === "failed-publication") return undefined;
+      throw new LedgerError(
+        "LOCK_CORRUPT",
+        "Refusing to release a lock owned by another process",
+        { expectedToken: token, actualToken: current.token },
+      );
+    }
+    try {
+      await rename(canonical, tombstone);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return missingCanonical();
+      if (
+        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
+        performance.now() >= deadline
+      ) {
+        throw error;
+      }
+      await delay(randomDelay(1, 5));
+    }
+  }
+  const moved = await readOwnerWithRetry(tombstone, ownerReadFault);
+  if (moved.token !== token) {
+    throw new LedgerError(
+      "LOCK_CORRUPT",
+      "Moved lock ownership does not match the expected owner",
+      { expectedToken: token, actualToken: moved.token },
+    );
+  }
+  return tombstone;
+}
+
 async function tryReap(
   directory: string,
   canonical: string,
@@ -304,6 +400,7 @@ async function tryReap(
   isProcessAlive: (pid: number) => boolean | undefined,
   staleRename: (source: string, target: string) => Promise<void>,
   afterReaperPublish?: () => Promise<void>,
+  ownerReadFault?: () => void | Promise<void>,
 ): Promise<boolean> {
   if (now() - observed.acquiredAtMs < staleMs) return false;
   const alive = isProcessAlive(observed.pid);
@@ -326,7 +423,17 @@ async function tryReap(
   let movedCanonical: boolean;
   try {
     await afterReaperPublish?.();
-    current = await readContendedOwner(canonical);
+    current = await readOwnerWithRetry(canonical, ownerReadFault).catch(
+      (error: unknown) => {
+        if (
+          error instanceof LedgerError &&
+          (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+        ) {
+          return undefined;
+        }
+        throw error;
+      },
+    );
     if (current === undefined || current.token !== observed.token) return false;
     if (
       now() - current.acquiredAtMs < staleMs ||
@@ -356,7 +463,7 @@ async function tryReap(
       "Stale recovery moved a lock without retaining its owner identity",
     );
   }
-  const moved = await readOwner(tombstone);
+  const moved = await readOwnerWithRetry(tombstone, ownerReadFault);
   if (moved.token !== current.token) {
     throw new LedgerError(
       "LOCK_CORRUPT",
@@ -408,7 +515,10 @@ export async function acquireFileLock(
         try {
           await options.afterCanonicalPublish?.();
           await syncDirectory(directory);
-          const published = await readOwner(canonical);
+          const published = await readOwnerWithRetry(
+            canonical,
+            options.ownerReadFault,
+          );
           if (published.token !== token) {
             throw new LedgerError(
               "LOCK_CORRUPT",
@@ -417,12 +527,17 @@ export async function acquireFileLock(
             );
           }
         } catch (publicationError) {
-          await unlink(canonical).catch((cleanupError: unknown) => {
-            if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw cleanupError;
-            }
-          });
-          await syncDirectory(directory);
+          const failedPublication = await moveOwnedCanonical(
+            directory,
+            canonical,
+            token,
+            "failed-publication",
+            options.ownerReadFault,
+          );
+          if (failedPublication !== undefined) {
+            await unlink(failedPublication);
+            await syncDirectory(directory);
+          }
           throw publicationError;
         }
         await (options.stagingCleanup ?? unlink)(staging).catch(
@@ -434,35 +549,14 @@ export async function acquireFileLock(
           token,
           async release(): Promise<void> {
             if (released) return;
-            const tombstone = join(
+            const tombstone = await moveOwnedCanonical(
               directory,
-              `.ledger.lock.release-${token}-${randomUUID()}`,
+              canonical,
+              token,
+              "release",
+              options.ownerReadFault,
             );
-            const releaseDeadline = performance.now() + 1_000;
-            for (;;) {
-              const current = await readOwner(canonical);
-              if (current.token !== token) {
-                throw new LedgerError(
-                  "LOCK_CORRUPT",
-                  "Refusing to release a lock owned by another process",
-                  { expectedToken: token, actualToken: current.token },
-                );
-              }
-              try {
-                await rename(canonical, tombstone);
-                break;
-              } catch (error) {
-                const code = (error as NodeJS.ErrnoException).code;
-                if (
-                  (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
-                  performance.now() >= releaseDeadline
-                ) {
-                  throw error;
-                }
-                await delay(randomDelay(1, 5));
-              }
-            }
-            await unlink(tombstone);
+            if (tombstone !== undefined) await unlink(tombstone);
             await rm(staging, { force: true }).catch(() => undefined);
             await syncDirectory(directory);
             released = true;
@@ -492,6 +586,7 @@ export async function acquireFileLock(
           isProcessAlive,
           options.staleRename ?? rename,
           options.afterReaperPublish,
+          options.ownerReadFault,
         )
       ) {
         continue;

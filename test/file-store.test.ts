@@ -329,6 +329,51 @@ describe("FileLedgerStore durability", () => {
     expect(await readFile(logPath)).toEqual(before);
   });
 
+  it("does not treat missing data files as empty while an append intent survives", async () => {
+    const directory = await tempDirectory();
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_append_intent") throw new Error("crash");
+      },
+    });
+    await expect(appendEvents(crashing, [initialization()])).rejects.toThrow(
+      "crash",
+    );
+    await unlink(join(directory, "ledger.jsonl"));
+    await unlink(join(directory, "head.json"));
+    const store = new FileLedgerStore({ directory });
+
+    await expect(store.read()).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+    });
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 1,
+    });
+  });
+
+  it("reports physical damage before an outstanding append intent", async () => {
+    const directory = await tempDirectory();
+    const seed = new FileLedgerStore({ directory });
+    await appendEvents(seed, [initialization()]);
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_append_intent") throw new Error("crash");
+      },
+    });
+    await expect(appendEvents(crashing, [policy(2, 1)])).rejects.toThrow(
+      "crash",
+    );
+    await appendFile(join(directory, "ledger.jsonl"), "{malformed}\n", "utf8");
+
+    await expect(crashing.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 2,
+    });
+  });
+
   it("reports a partial suffix without repairing it during verify", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
