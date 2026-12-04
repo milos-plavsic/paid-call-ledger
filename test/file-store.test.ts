@@ -14,7 +14,7 @@ import { spawn } from "node:child_process";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { GENESIS_HASH } from "../src/domain/hash.js";
+import { GENESIS_HASH, hashEvent } from "../src/domain/hash.js";
 import type { UnhashedLedgerEvent } from "../src/domain/schema.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
 
@@ -477,6 +477,30 @@ describe("FileLedgerStore verification", () => {
     await appendEvents(store, [initialization(), policy(2, 1), policy(3, 2)]);
     return { directory, store };
   }
+
+  it("rejects a valid hash-chained suffix without a durable append intent", async () => {
+    const { directory, store } = await seeded();
+    const state = await store.read();
+    const unframed = hashEvent(policy(4, 3), state.headHash);
+    await appendFile(
+      join(directory, "ledger.jsonl"),
+      `${JSON.stringify(unframed)}\n`,
+      "utf8",
+    );
+
+    await expect(store.read()).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 4 },
+    });
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 4,
+    });
+    await expect(store.transact(async () => undefined)).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 4 },
+    });
+  });
 
   it.each([
     ["first", 0, 1],

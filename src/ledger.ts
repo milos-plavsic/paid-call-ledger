@@ -525,6 +525,20 @@ export class PaidCallLedger {
           },
         );
       }
+      if (
+        parsed.reason !== "process_handover" &&
+        attempt.dispatchedByPid !== process.pid
+      ) {
+        throw new LedgerError(
+          "INVALID_TRANSITION",
+          "Only the recorded dispatch owner may report its timeout or transport outcome",
+          {
+            attemptId: attempt.attemptId,
+            ownerPid: attempt.dispatchedByPid,
+            reporterPid: process.pid,
+          },
+        );
+      }
       await transaction.append([
         {
           schemaVersion: 1,

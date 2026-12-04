@@ -908,6 +908,13 @@ export class FileLedgerStore implements LedgerStore {
         { line: parsed.events.length + 1 },
       );
     }
+    if (parsed.state.eventCount > checkpoint.sequence) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The log has an unframed suffix beyond the trusted checkpoint",
+        { line: checkpoint.sequence + 1 },
+      );
+    }
     return parsed.state;
   }
 
@@ -959,6 +966,14 @@ export class FileLedgerStore implements LedgerStore {
           ok: false,
           line: parsed.events.length + 1,
           message: `Line ${parsed.events.length + 1} is not newline-terminated`,
+        };
+      }
+      if (parsed.state.eventCount > checkpoint.sequence) {
+        return {
+          ok: false,
+          line: checkpoint.sequence + 1,
+          message:
+            "The log has an unframed suffix beyond the trusted checkpoint",
         };
       }
       return {

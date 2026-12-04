@@ -123,6 +123,41 @@ describe("PaidCallLedger caps and policy", () => {
     ).toBe("DISPATCHED");
   });
 
+  it("refuses timeout reports from a process that does not own dispatch", async () => {
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-foreign-owner",
+      runId: "run-1",
+      estimatedCostMicros: 10,
+      provider: provider("lookup-foreign-owner"),
+      policy: { mode: "latest" },
+    });
+    await ledger.store.transact(async (transaction) => {
+      await transaction.append([
+        {
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 1,
+          eventId: "evt_foreign_dispatch",
+          type: "call_dispatched",
+          recordedAt: now.toISOString(),
+          payload: {
+            attemptId: attempt.attemptId,
+            ownerPid: process.pid + 1,
+          },
+        },
+      ]);
+    });
+
+    await expect(
+      ledger.markInconclusive({
+        attemptId: attempt.attemptId,
+        reason: "timeout",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId)?.status,
+    ).toBe("DISPATCHED");
+  });
+
   it("requires an explicit choice when the policy revision changed", async () => {
     await ledger.configurePolicy({
       runCapMicros: 200,
