@@ -126,7 +126,7 @@ describe("replayEvents", () => {
           eventId: "evt_3",
           type: "call_dispatched",
           recordedAt: at,
-          payload: { attemptId: "att_1" },
+          payload: { attemptId: "att_1", ownerPid: 123 },
         },
         {
           schemaVersion: 1,
@@ -275,7 +275,7 @@ describe("replayEvents", () => {
         eventId: "evt_4",
         type: "call_dispatched",
         recordedAt: at,
-        payload: { attemptId: "att_1" },
+        payload: { attemptId: "att_1", ownerPid: 123 },
       },
     );
 

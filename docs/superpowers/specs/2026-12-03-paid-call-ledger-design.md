@@ -177,15 +177,15 @@ The checkpoint is not a second source of financial state. It contains only `sche
 An append transaction may contain a causally related batch (for example, due expiries followed by one reservation), while holding the lock, and performs:
 
 1. Verify/replay the committed prefix and inspect any suffix.
-2. Append the complete batch as newline-terminated events whose hashes chain in order.
-3. `fsync` the log file.
+2. Persist and sync a write-ahead intent containing the prior checkpoint and exact hashed batch.
+3. Append the complete batch as newline-terminated events whose hashes chain in order, then `fsync` the log file.
 4. Write the new checkpoint to a uniquely named temporary file, `fsync` it, atomically rename it over the checkpoint, and sync the containing directory where supported.
-5. Only then return success.
+5. Remove the intent and sync the directory. Only then return success.
 
 Recovery rules make the two writes monotonic instead of requiring impossible cross-file atomicity:
 
 - Log equals checkpoint: normal.
-- Log has a complete, valid hash-chained suffix beyond checkpoint: the durable log wins and the checkpoint is advanced. This covers a crash after log sync but before checkpoint replacement and preserves idempotency if the caller never received success.
+- Log has a suffix beyond the checkpoint with a matching append intent: recovery verifies it is a byte prefix of the exact intended batch, rewrites the whole batch, and advances the checkpoint. A complete suffix without an intent fails closed because its transaction boundary is unknown.
 - Log has an incomplete final byte suffix beyond the checkpoint: mutation startup quarantines the discarded bytes and durably publishes a recovery intent containing the checkpoint anchor and exact `storage_recovered` event before truncating. It then truncates to the acknowledged boundary, syncs, appends that event, and advances the checkpoint. A crash at any boundary resumes the same intent. Read-only status/verification report an incomplete recovery and never repair it.
 - Log is shorter than the checkpoint, or diverges at/before it: integrity failure; no mutation or automatic repair is allowed. A missing last line is reported at that expected line.
 - A missing checkpoint is accepted only for a brand-new empty ledger. Otherwise verification fails. Disaster recovery requires an explicit operator workflow; silently regenerating it would defeat final-line deletion detection.
@@ -212,7 +212,7 @@ The public `PaidCallLedger` exposes focused operations for policy configuration,
 
 The helper accepts an injected clock and timeout scheduler in tests. It never makes real API calls. Low-level methods remain available for process handover and crash-recovery workflows.
 
-The executor appends `INCONCLUSIVE` when it observes a timeout or ambiguous transport failure. A process crash may leave an attempt in `DISPATCHED`; the ledger does not guess when a healthy-looking in-flight call is abandoned. Status identifies aged dispatched attempts, and reconciliation accepts both `DISPATCHED` and `INCONCLUSIVE` as conservative unresolved states. An operator may explicitly mark an orphaned dispatched attempt inconclusive, but resolution does not require that cosmetic transition first.
+The executor appends `INCONCLUSIVE` when it observes a timeout or ambiguous transport failure. A process crash may leave an attempt in `DISPATCHED`; the ledger does not guess when a healthy-looking in-flight call is abandoned. The dispatch event records its local owner PID. A handover process can record `process_handover` only after that PID is demonstrably absent, making the attempt `INCONCLUSIVE`; automatic lookup requires this fence. Manual evidence-backed resolution can still act directly on `DISPATCHED` when the operator decision itself establishes the handover condition.
 
 ## CLI
 
@@ -220,7 +220,7 @@ The ESM CLI provides:
 
 - `status`: validated JSON summary by policy revision, UTC day, run, state, and over-cap warnings.
 - `verify`: read-only full-chain and checkpoint verification; nonzero exit and physical line on failure.
-- `reconcile`: automatic lookup when the selected adapter supports it, or manual evidence-backed resolution arguments.
+- `reconcile`: manual evidence-backed resolution arguments. Automatic provider lookup remains in the library because adapters and credentials are application-owned.
 - `expire`: append expiry events for eligible `RESERVED` attempts and report what changed.
 
 CLI output is deterministic JSON by default for automation, with actionable errors on stderr and conventional nonzero exit codes. The library remains the primary API; provider adapters are supplied by consumers, while tests use simulated adapters.

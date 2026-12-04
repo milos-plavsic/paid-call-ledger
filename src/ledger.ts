@@ -103,6 +103,17 @@ const evidenceInputSchema = z
         message: "Measured provider evidence requires measured cost",
       });
     }
+    if (
+      providerResult &&
+      value.verdict !== "measured" &&
+      value.measuredCostMicros !== undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["measuredCostMicros"],
+        message: "Non-measured provider evidence cannot carry measured cost",
+      });
+    }
   });
 
 export type EvidenceInput = z.input<typeof evidenceInputSchema>;
@@ -164,6 +175,18 @@ function isExpiryDue(attempt: AttemptState, nowMs: number): boolean {
   );
 }
 
+function isLocalProcessAlive(pid: number): boolean | undefined {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    return undefined;
+  }
+}
+
 function sameProviderIdentity(
   left: ProviderIdentity,
   right: ProviderIdentity,
@@ -173,6 +196,16 @@ function sameProviderIdentity(
     left.accountScope === right.accountScope &&
     left.lookupKey === right.lookupKey
   );
+}
+
+function internalActor(
+  prefix: "adapter" | "reconciler",
+  value: string,
+): string {
+  const actor = `${prefix}:${value}`;
+  return actor.length <= 256
+    ? actor
+    : `${prefix}:sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
 }
 
 function assertProviderIdentityUnused(
@@ -448,7 +481,7 @@ export class PaidCallLedger {
           eventId: this.#idFactory("evt"),
           type: "call_dispatched",
           recordedAt: now.toISOString(),
-          payload: { attemptId: attempt.attemptId },
+          payload: { attemptId: attempt.attemptId, ownerPid: process.pid },
         },
       ]);
     });
@@ -472,6 +505,26 @@ export class PaidCallLedger {
       .strict()
       .parse(input);
     await this.store.transact(async (transaction) => {
+      const attempt = transaction.state.attempts.get(parsed.attemptId);
+      if (attempt === undefined) {
+        throw new LedgerError("NOT_FOUND", "Attempt was not found", {
+          attemptId: parsed.attemptId,
+        });
+      }
+      if (
+        parsed.reason === "process_handover" &&
+        (attempt.dispatchedByPid === undefined ||
+          isLocalProcessAlive(attempt.dispatchedByPid) !== false)
+      ) {
+        throw new LedgerError(
+          "INVALID_TRANSITION",
+          "Process handover requires the recorded dispatch owner to be absent",
+          {
+            attemptId: attempt.attemptId,
+            ownerPid: attempt.dispatchedByPid,
+          },
+        );
+      }
       await transaction.append([
         {
           schemaVersion: 1,
@@ -716,6 +769,34 @@ export class PaidCallLedger {
       );
     }
     if (!hasLookup(input.adapter)) return { status: "manual_required" };
+    if (attempt.status === "SETTLED") {
+      if (
+        attempt.decision?.decidedBy === "provider_lookup" &&
+        (attempt.decision.outcome === "settled_measured" ||
+          attempt.decision.outcome === "not_sent")
+      ) {
+        return { status: "resolved", outcome: attempt.decision.outcome };
+      }
+      throw new LedgerError(
+        "CONFLICTING_RESOLUTION",
+        "Attempt is already settled by another reconciliation path",
+        { attemptId: attempt.attemptId },
+      );
+    }
+    if (attempt.status !== "INCONCLUSIVE") {
+      throw new LedgerError(
+        "INVALID_TRANSITION",
+        "Automatic lookup requires an inconclusive attempt; a handover must first fence the original worker",
+        { attemptId: attempt.attemptId, status: attempt.status },
+      );
+    }
+    if (attempt.inconclusiveReason === "unknown") {
+      throw new LedgerError(
+        "INVALID_TRANSITION",
+        "Automatic lookup requires a concrete timeout, transport, or fenced handover reason",
+        { attemptId: attempt.attemptId },
+      );
+    }
 
     const rawResult = await input.adapter.lookup({
       attemptId: attempt.attemptId,
@@ -737,6 +818,30 @@ export class PaidCallLedger {
       .update(`${attempt.attemptId}:${digest}`, "utf8")
       .digest("hex")
       .slice(0, 48)}`;
+    const reconcilerActor = internalActor(
+      "reconciler",
+      input.adapter.providerId,
+    );
+    const decision: ResolutionDecision | undefined =
+      result.kind === "measured"
+        ? {
+            outcome: "settled_measured",
+            decidedBy: "provider_lookup",
+            actor: reconcilerActor,
+            rationale: "Provider lookup returned measured usage",
+            evidenceIds: [evidenceId],
+            costMicros: result.costMicros,
+          }
+        : result.kind === "not_sent"
+          ? {
+              outcome: "not_sent",
+              decidedBy: "provider_lookup",
+              actor: reconcilerActor,
+              rationale: "Provider lookup proved the request was not sent",
+              evidenceIds: [evidenceId],
+              costMicros: 0,
+            }
+          : undefined;
     return this.store.transact(async (transaction) => {
       const current = transaction.state.attempts.get(attempt.attemptId);
       if (current === undefined) {
@@ -751,6 +856,13 @@ export class PaidCallLedger {
         );
       }
       if (current.status !== attempt.status) {
+        if (
+          decision !== undefined &&
+          current.decision !== undefined &&
+          JSON.stringify(current.decision) === JSON.stringify(decision)
+        ) {
+          return { status: "resolved", outcome: decision.outcome };
+        }
         throw new LedgerError(
           "INVALID_TRANSITION",
           "Attempt state changed while provider reconciliation was in flight",
@@ -781,7 +893,7 @@ export class PaidCallLedger {
             verdict: result.kind,
             reference: result.reference,
             digest,
-            recordedBy: `reconciler:${input.adapter.providerId}`,
+            recordedBy: reconcilerActor,
           },
         });
       } else if (
@@ -806,24 +918,12 @@ export class PaidCallLedger {
         await transaction.append(events);
         return { status: result.kind };
       }
-      const decision: ResolutionDecision =
-        result.kind === "measured"
-          ? {
-              outcome: "settled_measured",
-              decidedBy: "provider_lookup",
-              actor: `reconciler:${input.adapter.providerId}`,
-              rationale: "Provider lookup returned measured usage",
-              evidenceIds: [evidenceId],
-              costMicros: result.costMicros,
-            }
-          : {
-              outcome: "not_sent",
-              decidedBy: "provider_lookup",
-              actor: `reconciler:${input.adapter.providerId}`,
-              rationale: "Provider lookup proved the request was not sent",
-              evidenceIds: [evidenceId],
-              costMicros: 0,
-            };
+      if (decision === undefined) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "Terminal reconciliation decision was not constructed",
+        );
+      }
       if (current.decision !== undefined) {
         if (JSON.stringify(current.decision) !== JSON.stringify(decision)) {
           throw new LedgerError(

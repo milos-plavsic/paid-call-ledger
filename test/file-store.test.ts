@@ -3,6 +3,7 @@ import {
   mkdir,
   readFile,
   rm,
+  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -150,6 +151,38 @@ describe("FileLedgerStore durability", () => {
     });
   });
 
+  it("resumes an entire event batch from its durable append intent", async () => {
+    const directory = await tempDirectory();
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if ((stage as string) === "after_append_intent") {
+          throw new Error("crash after intent");
+        }
+      },
+    });
+    await expect(
+      appendEvents(crashing, [initialization(), policy(2, 1)]),
+    ).rejects.toThrow("crash after intent");
+    const intent = JSON.parse(
+      await readFile(join(directory, "append.json"), "utf8"),
+    ) as { events: unknown[] };
+    await appendFile(
+      join(directory, "ledger.jsonl"),
+      `${JSON.stringify(intent.events[0])}\n`,
+      "utf8",
+    );
+
+    const recovered = new FileLedgerStore({ directory });
+    await recovered.transact(async () => undefined);
+    expect((await recovered.read()).policy?.revision).toBe(1);
+    await expect(recovered.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 2,
+      checkpointLag: 0,
+    });
+  });
+
   it("durably appends and replays an event batch", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
@@ -179,6 +212,7 @@ describe("FileLedgerStore durability", () => {
     await appendEvents(store, [initialization()]);
 
     expect(stages).toEqual([
+      "after_append_intent",
       "after_log_write",
       "after_log_sync",
       "after_checkpoint_temp_sync",
@@ -418,6 +452,22 @@ describe("FileLedgerStore durability", () => {
 });
 
 describe("FileLedgerStore verification", () => {
+  it("does not create storage while reading an absent ledger", async () => {
+    const directory = join(
+      tmpdir(),
+      `paid-call-ledger-absent-${process.pid}-${crypto.randomUUID()}`,
+    );
+    cleanup.push(directory);
+    const store = new FileLedgerStore({ directory });
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 0,
+    });
+    expect((await store.read()).eventCount).toBe(0);
+    await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   async function seeded(): Promise<{
     directory: string;
     store: FileLedgerStore;

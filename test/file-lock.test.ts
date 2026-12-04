@@ -161,6 +161,22 @@ describe("acquireFileLock", () => {
     ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
   });
 
+  it("keeps a published lock usable when staging cleanup is transiently denied", async () => {
+    const directory = await tempDirectory();
+    const lock = await acquireFileLock({
+      directory,
+      stagingCleanup: async () => {
+        const error = new Error("sharing violation") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      },
+    });
+    await lock.release();
+
+    const successor = await acquireFileLock({ directory, timeoutMs: 100 });
+    await successor.release();
+  });
+
   it("does not release a successor whose token replaced its ownership", async () => {
     const directory = await tempDirectory();
     const lock = await acquireFileLock({ directory });

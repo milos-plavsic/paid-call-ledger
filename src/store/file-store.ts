@@ -52,11 +52,22 @@ const recoveryIntentSchema = z
 
 type RecoveryIntent = z.infer<typeof recoveryIntentSchema>;
 
+const appendIntentSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    checkpoint: checkpointSchema,
+    events: z.array(ledgerEventSchema).min(1),
+  })
+  .strict();
+
+type AppendIntent = z.infer<typeof appendIntentSchema>;
+
 export type FileStoreFaultStage =
   | "after_log_write"
   | "after_log_sync"
   | "after_checkpoint_temp_sync"
   | "after_checkpoint_rename"
+  | "after_append_intent"
   | "after_recovery_intent"
   | "after_recovery_truncate"
   | "after_recovery_append";
@@ -68,6 +79,8 @@ export interface FileLedgerLockOptions {
   readonly retryMaxMs?: number;
   /** @internal Test hook for deterministic contention scheduling. */
   readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
+  /** @internal Test hook for staging cleanup faults. */
+  readonly stagingCleanup?: (path: string) => Promise<void>;
 }
 
 export interface FileLedgerStoreOptions {
@@ -205,6 +218,7 @@ export class FileLedgerStore implements LedgerStore {
   readonly #directory: string;
   readonly #logPath: string;
   readonly #checkpointPath: string;
+  readonly #appendIntentPath: string;
   readonly #recoveryPath: string;
   readonly #clock: () => Date;
   readonly #lockOptions: FileLedgerLockOptions;
@@ -215,6 +229,7 @@ export class FileLedgerStore implements LedgerStore {
     this.#directory = options.directory;
     this.#logPath = join(options.directory, "ledger.jsonl");
     this.#checkpointPath = join(options.directory, "head.json");
+    this.#appendIntentPath = join(options.directory, "append.json");
     this.#recoveryPath = join(options.directory, "recovery.json");
     this.#clock = options.clock ?? (() => new Date());
     this.#lockOptions = options.lockOptions ?? {};
@@ -290,6 +305,121 @@ export class FileLedgerStore implements LedgerStore {
     }
     await rename(temporary, this.#recoveryPath);
     await syncDirectory(this.#directory);
+  }
+
+  async #writeAppendIntent(intent: AppendIntent): Promise<void> {
+    const temporary = join(
+      this.#directory,
+      `.append.json.tmp-${process.pid}-${randomUUID()}`,
+    );
+    const handle = await open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(intent)}\n`, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, this.#appendIntentPath);
+    await syncDirectory(this.#directory);
+  }
+
+  async #readAppendIntent(): Promise<AppendIntent> {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readFile(this.#appendIntentPath, "utf8"));
+    } catch (error) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The durable append intent is unreadable",
+        { line: 1 },
+        { cause: error },
+      );
+    }
+    const parsed = appendIntentSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The durable append intent has an invalid schema",
+        { line: 1, issues: parsed.error.issues },
+      );
+    }
+    return parsed.data;
+  }
+
+  async #clearAppendIntent(): Promise<void> {
+    await unlink(this.#appendIntentPath);
+    await syncDirectory(this.#directory);
+  }
+
+  async #resumeAppend(): Promise<void> {
+    if (!(await exists(this.#appendIntentPath))) return;
+    const intent = await this.#readAppendIntent();
+    const checkpoint = await this.#readCheckpoint();
+    const buffer = await readFile(this.#logPath);
+    const parsed = parseCompleteLines(buffer, checkpoint.sequence);
+    this.#validateCheckpoint(parsed, checkpoint);
+
+    const baseEvents = parsed.events.slice(0, intent.checkpoint.sequence);
+    const baseState = replayEvents(baseEvents);
+    if (
+      baseState.eventCount !== intent.checkpoint.sequence ||
+      baseState.headHash !== intent.checkpoint.headHash
+    ) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The append intent is not anchored to the trusted log prefix",
+        { line: Math.max(1, intent.checkpoint.sequence) },
+      );
+    }
+    const intendedEvents = [...baseEvents, ...intent.events];
+    const intendedState = replayEvents(intendedEvents);
+    const intendedCheckpoint = checkpointFor(intendedState);
+
+    if (
+      checkpoint.sequence === intendedCheckpoint.sequence &&
+      checkpoint.headHash === intendedCheckpoint.headHash
+    ) {
+      await this.#clearAppendIntent();
+      return;
+    }
+    if (
+      checkpoint.sequence !== intent.checkpoint.sequence ||
+      checkpoint.headHash !== intent.checkpoint.headHash ||
+      parsed.checkpointByteLength < 0
+    ) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The append intent does not match the trusted checkpoint",
+        { line: Math.max(1, checkpoint.sequence) },
+      );
+    }
+
+    const presentSuffix = buffer.subarray(parsed.checkpointByteLength);
+    const expectedSuffix = Buffer.from(
+      intent.events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+      "utf8",
+    );
+    if (
+      presentSuffix.length > expectedSuffix.length ||
+      !expectedSuffix.subarray(0, presentSuffix.length).equals(presentSuffix)
+    ) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The log suffix does not match its durable append intent",
+        { line: checkpoint.sequence + 1 },
+      );
+    }
+
+    const log = await open(this.#logPath, "r+");
+    try {
+      await log.truncate(parsed.checkpointByteLength);
+      await log.sync();
+    } finally {
+      await log.close();
+    }
+    await this.#appendHashed(intent.events, false);
+    await this.#writeCheckpoint(intendedCheckpoint, false);
+    await this.#clearAppendIntent();
   }
 
   async #readRecoveryIntent(): Promise<RecoveryIntent> {
@@ -463,7 +593,10 @@ export class FileLedgerStore implements LedgerStore {
     }
   }
 
-  async #appendHashed(events: readonly LedgerEvent[]): Promise<void> {
+  async #appendHashed(
+    events: readonly LedgerEvent[],
+    injectFaults = true,
+  ): Promise<void> {
     if (events.length === 0) return;
     const handle = await open(this.#logPath, "a", 0o600);
     try {
@@ -471,12 +604,12 @@ export class FileLedgerStore implements LedgerStore {
         events.map((event) => `${JSON.stringify(event)}\n`).join(""),
         "utf8",
       );
-      await this.#faultInjector?.("after_log_write");
+      if (injectFaults) await this.#faultInjector?.("after_log_write");
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await this.#faultInjector?.("after_log_sync");
+    if (injectFaults) await this.#faultInjector?.("after_log_sync");
   }
 
   async #recoverPartial(
@@ -503,6 +636,8 @@ export class FileLedgerStore implements LedgerStore {
     } finally {
       await quarantine.close();
     }
+    await syncDirectory(quarantineDirectory);
+    await syncDirectory(this.#directory);
 
     const keptEvents = parsed.events.slice(0, checkpoint.sequence);
     const keptState = replayEvents(keptEvents);
@@ -547,6 +682,7 @@ export class FileLedgerStore implements LedgerStore {
 
   async #loadForMutation(): Promise<LoadedLedger> {
     await this.#ensureGenesis();
+    await this.#resumeAppend();
     await this.#resumeRecovery();
     const checkpoint = await this.#readCheckpoint();
     const buffer = await readFile(this.#logPath);
@@ -556,13 +692,11 @@ export class FileLedgerStore implements LedgerStore {
       return this.#recoverPartial(buffer, parsed, checkpoint);
     }
     if (parsed.state.eventCount > checkpoint.sequence) {
-      const log = await open(this.#logPath, "r+");
-      try {
-        await log.sync();
-      } finally {
-        await log.close();
-      }
-      await this.#writeCheckpoint(checkpointFor(parsed.state), false);
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The log has an unframed suffix beyond the trusted checkpoint",
+        { line: checkpoint.sequence + 1 },
+      );
     }
     return { events: parsed.events, state: parsed.state };
   }
@@ -620,8 +754,15 @@ export class FileLedgerStore implements LedgerStore {
             }
             const candidateEvents = [...loaded.events, ...hashed];
             const candidateState = replayEvents(candidateEvents);
+            await this.#writeAppendIntent({
+              schemaVersion: 1,
+              checkpoint: checkpointFor(loaded.state),
+              events: hashed,
+            });
+            await this.#faultInjector?.("after_append_intent");
             await this.#appendHashed(hashed);
             await this.#writeCheckpoint(checkpointFor(candidateState), true);
+            await this.#clearAppendIntent();
             loaded.events = candidateEvents;
             loaded.state = candidateState;
             return hashed;
@@ -675,50 +816,102 @@ export class FileLedgerStore implements LedgerStore {
   }
 
   public async read(): Promise<LedgerState> {
-    const lock = await acquireFileLock({
-      directory: this.#directory,
-      ...this.#lockOptions,
-    });
-    try {
-      const logExists = await exists(this.#logPath);
-      const checkpointExists = await exists(this.#checkpointPath);
-      if (!logExists && !checkpointExists) return replayEvents([]);
-      if (await exists(this.#recoveryPath)) {
-        throw new LedgerError(
-          "INTEGRITY_ERROR",
-          "A durable storage recovery is incomplete",
-          { line: 1 },
-        );
-      }
-      if (!logExists || !checkpointExists) {
-        throw new LedgerError(
-          "INTEGRITY_ERROR",
-          "The ledger log and trusted checkpoint must both exist",
-          { line: 1 },
-        );
-      }
-      const checkpoint = await this.#readCheckpoint();
-      const buffer = await readFile(this.#logPath);
-      const parsed = parseCompleteLines(buffer, checkpoint.sequence);
-      this.#validateCheckpoint(parsed, checkpoint);
-      if (parsed.partial.length > 0) {
-        throw new LedgerError(
-          "INTEGRITY_ERROR",
-          `Line ${parsed.events.length + 1} is not newline-terminated`,
-          { line: parsed.events.length + 1 },
-        );
-      }
-      return parsed.state;
-    } finally {
-      await lock.release();
+    const logExists = await exists(this.#logPath);
+    const checkpointExists = await exists(this.#checkpointPath);
+    if (!logExists && !checkpointExists) return replayEvents([]);
+    if (await exists(this.#recoveryPath)) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "A durable storage recovery is incomplete",
+        { line: 1 },
+      );
     }
+    if (!logExists || !checkpointExists) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "The ledger log and trusted checkpoint must both exist",
+        { line: 1 },
+      );
+    }
+    const checkpoint = await this.#readCheckpoint();
+    const buffer = await readFile(this.#logPath);
+    const parsed = parseCompleteLines(buffer, checkpoint.sequence);
+    this.#validateCheckpoint(parsed, checkpoint);
+    if (await exists(this.#appendIntentPath)) {
+      let intent: AppendIntent | undefined;
+      try {
+        intent = await this.#readAppendIntent();
+      } catch (error) {
+        if (!(
+          error instanceof LedgerError &&
+          (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+        )) {
+          throw error;
+        }
+      }
+      if (intent !== undefined) {
+        const baseEvents = parsed.events.slice(0, intent.checkpoint.sequence);
+        const baseState = replayEvents(baseEvents);
+        if (
+          baseState.eventCount !== intent.checkpoint.sequence ||
+          baseState.headHash !== intent.checkpoint.headHash
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The append intent is not anchored to the trusted log prefix",
+            { line: Math.max(1, intent.checkpoint.sequence) },
+          );
+        }
+        const intendedState = replayEvents([...baseEvents, ...intent.events]);
+        const target = checkpointFor(intendedState);
+        if (
+          checkpoint.sequence === target.sequence &&
+          checkpoint.headHash === target.headHash
+        ) {
+          return replayEvents(parsed.events.slice(0, checkpoint.sequence));
+        }
+        if (
+          checkpoint.sequence !== intent.checkpoint.sequence ||
+          checkpoint.headHash !== intent.checkpoint.headHash ||
+          parsed.checkpointByteLength < 0
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The append intent does not match the trusted checkpoint",
+            { line: Math.max(1, checkpoint.sequence) },
+          );
+        }
+        const presentSuffix = buffer.subarray(parsed.checkpointByteLength);
+        const expectedSuffix = Buffer.from(
+          intent.events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+          "utf8",
+        );
+        if (
+          presentSuffix.length > expectedSuffix.length ||
+          !expectedSuffix
+            .subarray(0, presentSuffix.length)
+            .equals(presentSuffix)
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The log suffix does not match its durable append intent",
+            { line: checkpoint.sequence + 1 },
+          );
+        }
+        return baseState;
+      }
+    }
+    if (parsed.partial.length > 0) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        `Line ${parsed.events.length + 1} is not newline-terminated`,
+        { line: parsed.events.length + 1 },
+      );
+    }
+    return parsed.state;
   }
 
   public async verify(): Promise<VerificationResult> {
-    const lock = await acquireFileLock({
-      directory: this.#directory,
-      ...this.#lockOptions,
-    });
     try {
       const logExists = await exists(this.#logPath);
       const checkpointExists = await exists(this.#checkpointPath);
@@ -738,6 +931,13 @@ export class FileLedgerStore implements LedgerStore {
           ok: false,
           line: 1,
           message: "A durable storage recovery is incomplete",
+        };
+      }
+      if (await exists(this.#appendIntentPath)) {
+        return {
+          ok: false,
+          line: 1,
+          message: "A durable append is incomplete",
         };
       }
       const buffer = await readFile(this.#logPath);
@@ -783,8 +983,6 @@ export class FileLedgerStore implements LedgerStore {
         };
       }
       throw error;
-    } finally {
-      await lock.release();
     }
   }
 }

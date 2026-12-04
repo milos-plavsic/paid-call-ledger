@@ -196,4 +196,48 @@ describe("paid-call-ledger CLI", () => {
       code: "RECONCILIATION_EVIDENCE_REQUIRED",
     });
   });
+
+  it("makes an identical manual reconciliation retry idempotent", async () => {
+    const { directory, ledger } = await fixture();
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-cli-retry",
+      runId: "run-1",
+      estimatedCostMicros: 25,
+      provider: {
+        providerId: "simulated",
+        accountScope: "tenant-a",
+        lookupKey: "lookup-cli-retry",
+      },
+      policy: { mode: "latest" },
+    });
+    await ledger.markDispatched({ attemptId: attempt.attemptId });
+    await ledger.markInconclusive({
+      attemptId: attempt.attemptId,
+      reason: "timeout",
+    });
+    const args = [
+      "reconcile",
+      "--ledger",
+      directory,
+      "--attempt-id",
+      attempt.attemptId,
+      "--outcome",
+      "settled_assumed",
+      "--actor",
+      "operator:alice",
+      "--rationale",
+      "Assume the unresolved call was charged",
+      "--evidence-kind",
+      "aggregate_usage",
+      "--evidence-reference",
+      "billing-report",
+      "--evidence-digest",
+      "b".repeat(64),
+    ];
+
+    expect((await invoke(args)).exitCode).toBe(0);
+    const eventCount = (await ledger.status()).eventCount;
+    expect((await invoke(args)).exitCode).toBe(0);
+    expect((await ledger.status()).eventCount).toBe(eventCount);
+  });
 });

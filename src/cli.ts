@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { z, ZodError } from "zod";
 
 import { LedgerError } from "./domain/errors.js";
@@ -182,7 +184,33 @@ async function runReconcile(
   if (costMicros === undefined) {
     throw new CliUsageError("--cost-micros is required for settled_measured");
   }
-  const evidenceId = await ledger.recordEvidence({
+  const evidenceId = `ev_cli_${createHash("sha256")
+    .update(
+      JSON.stringify({
+        attemptId,
+        evidenceKind,
+        provider:
+          evidenceKind === "aggregate_usage" ? undefined : attempt.provider,
+        measuredCostMicros:
+          outcome === "settled_measured" ? costMicros : undefined,
+        verdict:
+          outcome === "settled_measured"
+            ? "measured"
+            : outcome === "not_sent" &&
+                (evidenceKind === "provider_response" ||
+                  evidenceKind === "provider_lookup")
+              ? "not_sent"
+              : undefined,
+        reference,
+        digest,
+        recordedBy: actor,
+      }),
+      "utf8",
+    )
+    .digest("hex")
+    .slice(0, 48)}`;
+  await ledger.recordEvidence({
+    evidenceId,
     attemptId,
     kind: evidenceKind,
     ...(evidenceKind === "aggregate_usage"

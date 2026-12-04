@@ -25,6 +25,9 @@ export interface AttemptState {
   effectiveCostMicros: bigint;
   decision?: ResolutionDecision;
   retryAuthorized: boolean;
+  dispatchedByPid?: number;
+  inconclusiveReason?:
+    "timeout" | "transport_error" | "process_handover" | "unknown";
 }
 
 export type ReservationPermission =
@@ -239,12 +242,14 @@ function applyEvent(
       const attempt = getAttempt(state, event.payload.attemptId, line);
       ensureStatus(attempt, ["RESERVED"], line);
       attempt.status = "DISPATCHED";
+      attempt.dispatchedByPid = event.payload.ownerPid;
       return;
     }
     case "call_inconclusive": {
       const attempt = getAttempt(state, event.payload.attemptId, line);
       ensureStatus(attempt, ["DISPATCHED"], line);
       attempt.status = "INCONCLUSIVE";
+      attempt.inconclusiveReason = event.payload.reason;
       return;
     }
     case "evidence_recorded": {

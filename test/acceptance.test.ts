@@ -292,6 +292,10 @@ describe("requested acceptance guarantees", () => {
       const ledger = new PaidCallLedger({
         store: new FileLedgerStore({ directory }),
       });
+      await ledger.markInconclusive({
+        attemptId: attempt.attemptId,
+        reason: "process_handover",
+      });
       if (supportsLookup) {
         const adapter = new LookupSimulatedProvider({
           scenario: { kind: "lost_response" },

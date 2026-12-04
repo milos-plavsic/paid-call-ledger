@@ -37,6 +37,8 @@ export interface FileLockOptions {
   readonly isProcessAlive?: (pid: number) => boolean | undefined;
   /** @internal Test hook for deterministic contention scheduling. */
   readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
+  /** @internal Test hook for staging cleanup faults. */
+  readonly stagingCleanup?: (path: string) => Promise<void>;
 }
 
 export interface FileLock {
@@ -250,7 +252,9 @@ export async function acquireFileLock(
     for (;;) {
       try {
         await link(staging, canonical);
-        await unlink(staging);
+        await (options.stagingCleanup ?? unlink)(staging).catch(
+          () => undefined,
+        );
         await syncDirectory(directory);
         const published = await readOwner(canonical);
         if (published.token !== token) {
@@ -295,6 +299,7 @@ export async function acquireFileLock(
               }
             }
             await unlink(tombstone);
+            await rm(staging, { force: true }).catch(() => undefined);
             await syncDirectory(directory);
             released = true;
           },

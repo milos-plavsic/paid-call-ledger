@@ -128,7 +128,7 @@ describe("evidence-backed reconciliation", () => {
     ).rejects.toThrow("Only provider result evidence may carry a verdict");
   });
 
-  it("rejects a stale lookup result when attempt state changes during lookup", async () => {
+  it("requires an explicit inconclusive fence before automatic lookup", async () => {
     const attempt = await ledger.reserve({
       logicalKey: "logical-lookup-race",
       runId: "run-1",
@@ -140,14 +140,8 @@ describe("evidence-backed reconciliation", () => {
       },
       policy: { mode: "latest" },
     });
-    let signalLookupStarted: (() => void) | undefined;
-    const lookupStarted = new Promise<void>((resolve) => {
-      signalLookupStarted = resolve;
-    });
-    let returnLookup: (() => void) | undefined;
-    const lookupReleased = new Promise<void>((resolve) => {
-      returnLookup = resolve;
-    });
+    await ledger.markDispatched({ attemptId: attempt.attemptId });
+    let lookupCalled = false;
     const adapter = {
       providerId: "simulated",
       accountScope: "tenant-a",
@@ -158,23 +152,14 @@ describe("evidence-backed reconciliation", () => {
         reason: "unused",
       }),
       lookup: async () => {
-        signalLookupStarted?.();
-        await lookupReleased;
+        lookupCalled = true;
         return { kind: "not_sent" as const, reference: "lookup-not-sent" };
       },
     };
-    const reconciliation = ledger.reconcileWith({
-      attemptId: attempt.attemptId,
-      adapter,
-    });
-    void reconciliation.catch(() => undefined);
-    await lookupStarted;
-    await ledger.markDispatched({ attemptId: attempt.attemptId });
-    returnLookup?.();
-
-    await expect(reconciliation).rejects.toMatchObject({
-      code: "INVALID_TRANSITION",
-    });
+    await expect(
+      ledger.reconcileWith({ attemptId: attempt.attemptId, adapter }),
+    ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    expect(lookupCalled).toBe(false);
     expect(
       (await ledger.status()).attempts.get(attempt.attemptId),
     ).toMatchObject({
@@ -389,6 +374,60 @@ describe("evidence-backed reconciliation", () => {
       outcome: "settled_measured",
     });
     expect((await ledger.status()).eventCount).toBe(eventCount);
+  });
+
+  it("makes concurrent identical lookup reconciliation idempotent", async () => {
+    const attempt = await inconclusive("logical-concurrent-lookup");
+    let lookupCalls = 0;
+    let signalBothStarted: (() => void) | undefined;
+    const bothStarted = new Promise<void>((resolve) => {
+      signalBothStarted = resolve;
+    });
+    let releaseLookups: (() => void) | undefined;
+    const lookupsReleased = new Promise<void>((resolve) => {
+      releaseLookups = resolve;
+    });
+    const adapter = {
+      providerId: "simulated",
+      accountScope: "tenant-a",
+      lookupKeyFor: () => "unused",
+      call: async () => ({
+        kind: "not_sent" as const,
+        reference: "unused",
+        reason: "unused",
+      }),
+      lookup: async () => {
+        lookupCalls += 1;
+        if (lookupCalls === 2) signalBothStarted?.();
+        await lookupsReleased;
+        return {
+          kind: "measured" as const,
+          costMicros: 45,
+          reference: "concurrent-lookup",
+        };
+      },
+    };
+    const first = ledger.reconcileWith({
+      attemptId: attempt.attemptId,
+      adapter,
+    });
+    const second = ledger.reconcileWith({
+      attemptId: attempt.attemptId,
+      adapter,
+    });
+    await bothStarted;
+    releaseLookups?.();
+
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { status: "resolved", outcome: "settled_measured" },
+      { status: "resolved", outcome: "settled_measured" },
+    ]);
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId),
+    ).toMatchObject({
+      status: "SETTLED",
+      effectiveCostMicros: 45n,
+    });
   });
 
   it("requires manual evidence when the adapter has no lookup capability", async () => {

@@ -6,7 +6,9 @@ The log is both the durable source of truth and the audit history. Rebuilding st
 
 ## Checkpoint without two sources of financial truth
 
-`head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. The append protocol syncs the log first and publishes the checkpoint second. Recovery syncs and rolls a complete valid suffix forward. For a partial unacknowledged batch, it first writes a durable `recovery.json` intent containing the checkpoint anchor and exact recovery event, then truncates and appends. A crash between any of those writes resumes the same intent; read-only operations never repair it. A shorter or divergent log is never repaired automatically.
+`head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. Before writing a batch, `append.json` durably records its prior checkpoint and exact hashed events. Recovery accepts only a byte prefix of that intended batch and replays the whole batch, so a crash after one newline cannot commit half of an authorization-plus-reservation transaction. The intent is transient write-ahead metadata, not a second financial projection.
+
+For an unrelated partial tail, recovery writes `recovery.json` with the checkpoint anchor and exact recovery event before truncating and appending. A crash between any writes resumes the same intent; read-only operations never repair it. A shorter, divergent, or unframed suffix fails closed.
 
 This detects final-line deletion, which a bare hash chain cannot detect. It does not stop an attacker who can rewrite both files and recompute hashes; external signed anchoring is the stronger deployment option.
 
@@ -19,6 +21,8 @@ This is deliberately single-host. A database transaction/advisory lock is the ap
 ## Conservative dispatch boundary
 
 The ledger records `DISPATCHED` immediately before invoking the adapter. A crash between those operations may mark a request as possibly sent even when it was not. That false-positive uncertainty is safer than a false “not sent” claim. Reconciliation may later prove `not_sent`.
+
+Automatic provider lookup requires `INCONCLUSIVE`, never merely `DISPATCHED`. The dispatch event records its local owner PID, and a `process_handover` transition fails closed unless that PID is demonstrably absent. Provider adapters must treat a lookup `not_sent` result as an authoritative terminal verdict for that attempt key, not a transient absence observation.
 
 ## Money and totals
 

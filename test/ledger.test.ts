@@ -102,6 +102,27 @@ describe("PaidCallLedger caps and policy", () => {
     });
   });
 
+  it("refuses process handover while the dispatch owner is still alive", async () => {
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-live-owner",
+      runId: "run-1",
+      estimatedCostMicros: 10,
+      provider: provider("lookup-live-owner"),
+      policy: { mode: "latest" },
+    });
+    await ledger.markDispatched({ attemptId: attempt.attemptId });
+
+    await expect(
+      ledger.markInconclusive({
+        attemptId: attempt.attemptId,
+        reason: "process_handover",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId)?.status,
+    ).toBe("DISPATCHED");
+  });
+
   it("requires an explicit choice when the policy revision changed", async () => {
     await ledger.configurePolicy({
       runCapMicros: 200,

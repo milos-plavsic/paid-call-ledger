@@ -99,7 +99,12 @@ const basePayloads = {
     .strict(),
   policy_configured: policySchema,
   call_reserved: callReservedPayloadSchema,
-  call_dispatched: z.object({ attemptId: identifierSchema }).strict(),
+  call_dispatched: z
+    .object({
+      attemptId: identifierSchema,
+      ownerPid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    })
+    .strict(),
   call_inconclusive: z
     .object({
       attemptId: identifierSchema,
@@ -163,6 +168,17 @@ const basePayloads = {
           code: "custom",
           path: ["measuredCostMicros"],
           message: "Measured provider evidence requires measured cost",
+        });
+      }
+      if (
+        providerResult &&
+        value.verdict !== "measured" &&
+        value.measuredCostMicros !== undefined
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["measuredCostMicros"],
+          message: "Non-measured provider evidence cannot carry measured cost",
         });
       }
     }),

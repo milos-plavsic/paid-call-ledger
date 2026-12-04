@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { rename, writeFile } from "node:fs/promises";
 
 import { PaidCallLedger } from "../../src/ledger.js";
 import { FileLedgerStore } from "../../src/store/file-store.js";
@@ -29,8 +29,9 @@ if (directory === undefined || ready === undefined) {
     policy: { mode: "latest" },
   });
   await ledger.markDispatched({ attemptId: attempt.attemptId });
+  const temporaryReady = `${ready}.tmp-${process.pid}`;
   await writeFile(
-    ready,
+    temporaryReady,
     JSON.stringify({
       attemptId: attempt.attemptId,
       lookupKey,
@@ -38,5 +39,6 @@ if (directory === undefined || ready === undefined) {
     }),
     "utf8",
   );
+  await rename(temporaryReady, ready);
   setInterval(() => undefined, 1_000);
 }

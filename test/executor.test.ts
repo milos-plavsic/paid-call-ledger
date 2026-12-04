@@ -236,3 +236,52 @@ it("settles a late proven pre-send failure as not_sent", async () => {
     decision: { outcome: "not_sent", decidedBy: "late_response" },
   });
 });
+
+it("settles usage for a maximum-length provider identifier", async () => {
+  const ledger = await ledgerForTest();
+  const result = await executePaidCall({
+    ledger,
+    adapter: {
+      providerId: "p".repeat(256),
+      accountScope: "tenant-a",
+      lookupKeyFor: () => "max-provider-key",
+      call: async () => ({
+        kind: "success" as const,
+        response: "ok",
+        costMicros: 7,
+        reference: "max-provider-result",
+      }),
+    },
+    logicalKey: "logical-max-provider",
+    runId: "run-1",
+    request: { prompt: "hello" },
+    estimatedCostMicros: 10,
+    policy: { mode: "latest" },
+    timeoutMs: 100,
+  });
+
+  expect(result.status).toBe("settled");
+  expect((await ledger.status()).attempts.get(result.attemptId)).toMatchObject({
+    status: "SETTLED",
+    effectiveCostMicros: 7n,
+  });
+});
+
+it("rejects timeout values above Node's supported timer range", async () => {
+  const ledger = await ledgerForTest();
+  await expect(
+    executePaidCall({
+      ledger,
+      adapter: new NoLookupSimulatedProvider({
+        scenario: { kind: "lost_response" },
+      }),
+      logicalKey: "logical-large-timeout",
+      runId: "run-1",
+      request: { prompt: "hello" },
+      estimatedCostMicros: 10,
+      policy: { mode: "latest" },
+      timeoutMs: 2_147_483_648,
+    }),
+  ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+  expect((await ledger.status()).attempts.size).toBe(0);
+});

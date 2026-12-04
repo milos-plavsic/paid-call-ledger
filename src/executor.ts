@@ -30,6 +30,13 @@ export interface ExecutePaidCallInput<Request, Response> {
   readonly onBackgroundError?: (error: unknown) => void;
 }
 
+function adapterActor(providerId: string): string {
+  const actor = `adapter:${providerId}`;
+  return actor.length <= 256
+    ? actor
+    : `adapter:sha256:${createHash("sha256").update(providerId, "utf8").digest("hex")}`;
+}
+
 function digestEvidence(result: ProviderCallResult<unknown>): string {
   const billable =
     result.kind === "success"
@@ -61,6 +68,7 @@ async function settleProviderResult<Response>(
 ): Promise<void> {
   const evidenceId = `ev_${attemptId}_provider_result`;
   const evidenceKind = late ? "late_response" : "provider_response";
+  const actor = adapterActor(provider.providerId);
   await ledger.recordEvidence({
     evidenceId,
     attemptId,
@@ -72,7 +80,7 @@ async function settleProviderResult<Response>(
     verdict: result.kind === "success" ? "measured" : "not_sent",
     reference: result.reference,
     digest: digestEvidence(result),
-    recordedBy: `adapter:${provider.providerId}`,
+    recordedBy: actor,
   });
   if (result.kind === "success") {
     await ledger.resolve({
@@ -80,7 +88,7 @@ async function settleProviderResult<Response>(
       decision: {
         outcome: "settled_measured",
         decidedBy: late ? "late_response" : "provider_response",
-        actor: `adapter:${provider.providerId}`,
+        actor,
         rationale: late
           ? "Provider usage arrived after the local timeout"
           : "Provider response included measured usage",
@@ -94,7 +102,7 @@ async function settleProviderResult<Response>(
       decision: {
         outcome: "not_sent",
         decidedBy: late ? "late_response" : "provider_response",
-        actor: `adapter:${provider.providerId}`,
+        actor,
         rationale: result.reason,
         evidenceIds: [evidenceId],
         costMicros: 0,
@@ -106,10 +114,14 @@ async function settleProviderResult<Response>(
 export async function executePaidCall<Request, Response>(
   input: ExecutePaidCallInput<Request, Response>,
 ): Promise<PaidCallResult<Response>> {
-  if (!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs <= 0) {
+  if (
+    !Number.isSafeInteger(input.timeoutMs) ||
+    input.timeoutMs <= 0 ||
+    input.timeoutMs > 2_147_483_647
+  ) {
     throw new LedgerError(
       "VALIDATION_ERROR",
-      "timeoutMs must be a positive safe integer",
+      "timeoutMs must be an integer between 1 and 2147483647",
     );
   }
   const attemptToken = (input.attemptTokenFactory ?? randomUUID)();

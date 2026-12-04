@@ -22,6 +22,7 @@ Within one correctly protected local ledger directory on one host:
 ## What it does not guarantee
 
 - It cannot provide exactly-once execution at an external provider that offers neither idempotency nor request lookup.
+- The local handover fence is process-based: `process_handover` is refused while the recorded dispatch PID is alive. It cannot cover a provider send delegated to an unrelated external process, a different PID namespace, or another machine.
 - It cannot determine whether an unobservable call was charged from an aggregate usage report. That report is evidence, not proof about one request.
 - “Never pays twice” is the default dispatch rule, not a claim after an operator explicitly records `acceptPossibleDoubleCharge: true` and authorizes another attempt.
 - A local hash chain is tamper-evident, not tamper-proof. Someone who can rewrite both `ledger.jsonl` and `head.json` and recompute hashes can forge history.
@@ -111,7 +112,7 @@ Evidence priority is:
 3. An aggregate usage report, which can bound cost but cannot attribute one call.
 4. An operator attestation and decision.
 
-`reconcileWith` checks the adapter's provider and account scope before lookup and strictly validates the result. A measured lookup resolves to `settled_measured`; proof of no send resolves to `not_sent`; pending/unknown evidence remains unresolved. Lookup evidence uses a stable content-derived ID, and evidence plus a terminal resolution are appended in one locked batch, so retrying reconciliation is idempotent. An adapter without lookup returns `manual_required`.
+`reconcileWith` checks the adapter's provider and account scope before lookup and strictly validates the result. Automatic lookup is allowed only for an `INCONCLUSIVE` attempt. After a killed-worker handover, first record `process_handover` with `markInconclusive`; the file store refuses that transition unless the PID recorded at dispatch is absent. A measured lookup resolves to `settled_measured`; authoritative proof of no send resolves to `not_sent`; pending/unknown evidence remains unresolved. An adapter's `not_sent` lookup verdict must be terminal for that lookup key, not a momentary “not found” snapshot. Lookup evidence uses a stable content-derived ID, and evidence plus a terminal resolution are appended in one locked batch, so sequential and concurrent retries are idempotent. An adapter without lookup returns `manual_required`.
 
 For manual work, call `recordEvidence` and then `resolve`, or use the CLI. Valid outcomes are:
 
@@ -145,13 +146,14 @@ The ledger directory contains:
 
 - `ledger.jsonl`: authoritative immutable event history.
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
+- `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
 - `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
 - `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
-Append order is log write → log sync → temporary checkpoint write/sync → atomic checkpoint rename → directory sync where supported. A crash with a complete valid suffix rolls the checkpoint forward only after syncing that suffix. An incomplete suffix is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. After a crash at any later boundary, the next mutating operation resumes that intent; read-only `status` and `verify` report it and never repair storage. Divergence at or before the checkpoint fails closed.
+Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. After a crash at any later boundary, the next mutating operation resumes that intent. `status` and `verify` are lock-free, read-only inspections: they never create or repair storage, and status returns the last checkpointed state while an append is in progress. Divergence at or before the checkpoint fails closed.
 
-Store the directory on a protected local filesystem. Back up `ledger.jsonl` and `head.json` together. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
+Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, and any present intent file together. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
 
 For stronger tamper evidence, periodically sign and publish the head hash to an independent append-only audit system or immutable object store.
 

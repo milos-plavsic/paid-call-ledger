@@ -83,6 +83,10 @@ describe.each([
     expect(
       (await ledger.status()).attempts.get(attempt.attemptId)?.status,
     ).toBe("DISPATCHED");
+    await ledger.markInconclusive({
+      attemptId: attempt.attemptId,
+      reason: "process_handover",
+    });
 
     if (supportsLookup) {
       const adapter = new LookupSimulatedProvider({
