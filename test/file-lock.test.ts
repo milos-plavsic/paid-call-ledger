@@ -210,17 +210,17 @@ describe("acquireFileLock", () => {
       }),
     );
     await writeFile(
-      join(directory, ".ledger.lock.reap-dead-owner"),
+      join(directory, ".ledger.lock.reap-dead-owner-root"),
       JSON.stringify({
         pid: 424_243,
         token: "dead-reaper",
         acquiredAtMs: 1_000,
       }),
     );
-    await mkdir(
-      join(directory, ".ledger.lock.reap-claim-dead-owner-dead-reaper"),
+    await writeFile(
+      join(directory, ".ledger.lock.reap-stage-dead-owner-crashed"),
+      "",
     );
-
     const recovered = await acquireFileLock({
       directory,
       now: () => 10_000,

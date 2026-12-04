@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z, ZodError } from "zod";
 
 import { LedgerError } from "./domain/errors.js";
+import { resolutionDecisionSchema } from "./domain/schema.js";
 import { PaidCallLedger } from "./ledger.js";
 import { FileLedgerStore } from "./store/file-store.js";
 
@@ -209,14 +210,7 @@ async function runReconcile(
           evidenceKind === "aggregate_usage" ? undefined : attempt.provider,
         measuredCostMicros:
           outcome === "settled_measured" ? costMicros : undefined,
-        verdict:
-          outcome === "settled_measured"
-            ? "measured"
-            : outcome === "not_sent" &&
-                (evidenceKind === "provider_response" ||
-                  evidenceKind === "provider_lookup")
-              ? "not_sent"
-              : undefined,
+        verdict: outcome === "settled_measured" ? "measured" : undefined,
         reference,
         digest,
         recordedBy: actor,
@@ -225,6 +219,42 @@ async function runReconcile(
     )
     .digest("hex")
     .slice(0, 48)}`;
+  if (
+    outcome === "settled_assumed" &&
+    costMicros !== attempt.estimatedCostMicros
+  ) {
+    throw new CliUsageError(
+      "--cost-micros for settled_assumed must equal the reserved amount",
+    );
+  }
+  const decision = resolutionDecisionSchema.parse(
+    outcome === "settled_measured"
+      ? {
+          outcome,
+          decidedBy: "operator",
+          actor,
+          rationale,
+          evidenceIds: [evidenceId],
+          costMicros,
+        }
+      : outcome === "settled_assumed"
+        ? {
+            outcome,
+            decidedBy: "operator",
+            actor,
+            rationale,
+            evidenceIds: [evidenceId],
+            costMicros,
+          }
+        : {
+            outcome,
+            decidedBy: "operator",
+            actor,
+            rationale,
+            evidenceIds: [evidenceId],
+            costMicros: 0,
+          },
+  );
   await ledger.recordEvidence({
     evidenceId,
     attemptId,
@@ -235,44 +265,11 @@ async function runReconcile(
     ...(outcome === "settled_measured"
       ? { measuredCostMicros: costMicros }
       : {}),
-    ...(outcome === "settled_measured"
-      ? { verdict: "measured" as const }
-      : outcome === "not_sent" &&
-          (evidenceKind === "provider_response" ||
-            evidenceKind === "provider_lookup")
-        ? { verdict: "not_sent" as const }
-        : {}),
+    ...(outcome === "settled_measured" ? { verdict: "measured" as const } : {}),
     reference,
     digest,
     recordedBy: actor,
   });
-  const decision =
-    outcome === "settled_measured"
-      ? {
-          outcome,
-          decidedBy: "operator" as const,
-          actor,
-          rationale,
-          evidenceIds: [evidenceId],
-          costMicros,
-        }
-      : outcome === "settled_assumed"
-        ? {
-            outcome,
-            decidedBy: "operator" as const,
-            actor,
-            rationale,
-            evidenceIds: [evidenceId],
-            costMicros,
-          }
-        : {
-            outcome,
-            decidedBy: "operator" as const,
-            actor,
-            rationale,
-            evidenceIds: [evidenceId],
-            costMicros: 0 as const,
-          };
   const resolved = await ledger.resolve({ attemptId, decision });
   writeJson(io.stdout, {
     attemptId,

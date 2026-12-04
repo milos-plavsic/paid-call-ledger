@@ -62,7 +62,10 @@ const appendIntentSchema = z
 
 type AppendIntent = z.infer<typeof appendIntentSchema>;
 
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Decoder = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
 
 export type FileStoreFaultStage =
   | "after_log_write"
@@ -333,11 +336,15 @@ export class FileLedgerStore implements LedgerStore {
       );
       const appendIntent = after[1];
       const recoveryIntent = after[2];
+      const genesisPublicationInProgress =
+        lock !== undefined && log !== undefined && after[0] === undefined;
+      const durableMutationInProgress =
+        lock !== undefined &&
+        (appendIntent !== undefined || recoveryIntent !== undefined);
       if (
         stable &&
-        (appendIntent === undefined && recoveryIntent === undefined
-          ? true
-          : lock === undefined || attempt === 255)
+        ((!genesisPublicationInProgress && !durableMutationInProgress) ||
+          attempt === 255)
       ) {
         return {
           log,

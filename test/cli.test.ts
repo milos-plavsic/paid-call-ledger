@@ -245,6 +245,54 @@ describe("paid-call-ledger CLI", () => {
     },
   );
 
+  it.each([
+    ["empty rationale", "", "25"],
+    ["mismatched assumed cost", "Assume charged", "24"],
+  ] as const)(
+    "validates the complete manual decision before recording %s",
+    async (_case, rationale, cost) => {
+      const { directory, ledger } = await fixture();
+      const attempt = await ledger.reserve({
+        logicalKey: `logical-${cost}-${rationale.length}`,
+        runId: "run-1",
+        estimatedCostMicros: 25,
+        provider: {
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: `lookup-${cost}-${rationale.length}`,
+        },
+        policy: { mode: "latest" },
+      });
+      const before = (await ledger.status()).eventCount;
+
+      const result = await invoke([
+        "reconcile",
+        "--ledger",
+        directory,
+        "--attempt-id",
+        attempt.attemptId,
+        "--outcome",
+        "settled_assumed",
+        "--actor",
+        "operator:alice",
+        "--rationale",
+        rationale,
+        "--evidence-kind",
+        "aggregate_usage",
+        "--evidence-reference",
+        "billing-window",
+        "--evidence-digest",
+        "c".repeat(64),
+        "--cost-micros",
+        cost,
+      ]);
+
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.stderr)).toMatchObject({ code: "CLI_USAGE" });
+      expect((await ledger.status()).eventCount).toBe(before);
+    },
+  );
+
   it("makes an identical manual reconciliation retry idempotent", async () => {
     const { directory, ledger } = await fixture();
     const attempt = await ledger.reserve({

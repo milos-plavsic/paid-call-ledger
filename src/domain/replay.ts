@@ -247,7 +247,23 @@ function applyEvent(
     }
     case "call_inconclusive": {
       const attempt = getAttempt(state, event.payload.attemptId, line);
-      ensureStatus(attempt, ["DISPATCHED"], line);
+      ensureStatus(
+        attempt,
+        event.payload.reason === "process_handover"
+          ? ["DISPATCHED", "INCONCLUSIVE"]
+          : ["DISPATCHED"],
+        line,
+      );
+      if (
+        event.payload.reason === "process_handover" &&
+        attempt.inconclusiveReason === "process_handover"
+      ) {
+        throw transitionError(
+          "Process handover is already recorded",
+          line,
+          attempt.attemptId,
+        );
+      }
       attempt.status = "INCONCLUSIVE";
       attempt.inconclusiveReason = event.payload.reason;
       return;

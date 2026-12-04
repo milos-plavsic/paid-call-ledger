@@ -198,6 +198,19 @@ describe("PaidCallLedger caps and policy", () => {
     expect((await ledger.status()).policy?.revision).toBe(1);
   });
 
+  it("rejects a policy whose deadline is outside the event timestamp format", async () => {
+    const year10001 = new Date("+010001-01-01T00:00:00.000Z").getTime();
+    const ttl = year10001 - now.getTime();
+    await expect(
+      ledger.configurePolicy({
+        runCapMicros: 200,
+        dayCapMicros: 300,
+        reservationTtlMs: ttl,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect((await ledger.status()).policy?.revision).toBe(1);
+  });
+
   it("uses UTC reservation day for the day cap", async () => {
     await ledger.reserve({
       logicalKey: "logical-1",

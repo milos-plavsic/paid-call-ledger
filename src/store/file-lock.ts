@@ -6,7 +6,6 @@ import {
   readFile,
   rename,
   rm,
-  rmdir,
   stat,
   unlink,
 } from "node:fs/promises";
@@ -160,6 +159,66 @@ async function delay(milliseconds: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+async function publishReaperGeneration(
+  directory: string,
+  path: string,
+  lockToken: string,
+  owner: LockOwner,
+): Promise<boolean> {
+  const staging = join(
+    directory,
+    `.ledger.lock.reap-stage-${lockToken}-${owner.token}-${randomUUID()}`,
+  );
+  await writeOwner(staging, owner);
+  try {
+    try {
+      await link(staging, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+    await syncDirectory(directory);
+    return true;
+  } finally {
+    await unlink(staging).catch(() => undefined);
+  }
+}
+
+async function claimReaperGeneration(
+  directory: string,
+  lockToken: string,
+  owner: LockOwner,
+  now: () => number,
+  staleMs: number,
+  isProcessAlive: (pid: number) => boolean | undefined,
+): Promise<boolean> {
+  let generationPath = join(directory, `.ledger.lock.reap-${lockToken}-root`);
+  for (let depth = 0; depth < 1_024; depth += 1) {
+    if (
+      await publishReaperGeneration(directory, generationPath, lockToken, owner)
+    ) {
+      return true;
+    }
+    const generation = await readOwner(generationPath);
+    if (generation.token === owner.token) return true;
+    if (
+      now() - generation.acquiredAtMs < staleMs ||
+      isProcessAlive(generation.pid) !== false
+    ) {
+      return false;
+    }
+    generationPath = join(
+      directory,
+      `.ledger.lock.reap-${lockToken}-after-${generation.token}`,
+    );
+  }
+  throw new LedgerError(
+    "LOCK_CORRUPT",
+    "The stale-lock reaper generation chain is unreasonably deep",
+    { lockToken },
+  );
+}
+
 async function tryReap(
   directory: string,
   canonical: string,
@@ -172,96 +231,48 @@ async function tryReap(
   if (now() - observed.acquiredAtMs < staleMs) return false;
   const alive = isProcessAlive(observed.pid);
   if (alive !== false) return false;
-
-  const reaper = join(directory, `.ledger.lock.reap-${observed.token}`);
-  try {
-    await writeOwner(reaper, reaperOwner);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const abandoned = await readOwner(reaper);
-    if (
-      now() - abandoned.acquiredAtMs < staleMs ||
-      isProcessAlive(abandoned.pid) !== false
-    ) {
-      return false;
-    }
-    const claimDirectory = join(
+  if (
+    !(await claimReaperGeneration(
       directory,
-      `.ledger.lock.reap-claim-${observed.token}-${abandoned.token}`,
-    );
-    try {
-      await mkdir(claimDirectory);
-    } catch (claimError) {
-      if ((claimError as NodeJS.ErrnoException).code === "EEXIST") {
-        try {
-          await rmdir(claimDirectory);
-        } catch (cleanupError) {
-          const cleanupCode = (cleanupError as NodeJS.ErrnoException).code;
-          if (
-            cleanupCode !== "ENOENT" &&
-            cleanupCode !== "ENOTEMPTY" &&
-            cleanupCode !== "EEXIST"
-          ) {
-            throw cleanupError;
-          }
-        }
-        return false;
-      }
-      throw claimError;
-    }
-    const claimed = join(claimDirectory, "owner");
-    try {
-      await rename(reaper, claimed);
-    } catch (claimError) {
-      if ((claimError as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw claimError;
-    }
-    const moved = await readOwner(claimed);
-    if (moved.token !== abandoned.token) {
-      throw new LedgerError(
-        "LOCK_CORRUPT",
-        "Reaper ownership changed during stale recovery",
-        { expectedToken: abandoned.token, actualToken: moved.token },
-      );
-    }
+      observed.token,
+      reaperOwner,
+      now,
+      staleMs,
+      isProcessAlive,
+    ))
+  ) {
     return false;
   }
 
-  try {
-    const current = await readContendedOwner(canonical);
-    if (current === undefined || current.token !== observed.token) return false;
-    if (
-      now() - current.acquiredAtMs < staleMs ||
-      isProcessAlive(current.pid) !== false
-    ) {
-      return false;
-    }
-    const tombstone = join(
-      directory,
-      `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
-    );
-    try {
-      await rename(canonical, tombstone);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw error;
-    }
-    const moved = await readOwner(tombstone);
-    if (moved.token !== current.token) {
-      throw new LedgerError(
-        "LOCK_CORRUPT",
-        "Lock ownership changed during stale recovery",
-        { expectedToken: current.token, actualToken: moved.token },
-      );
-    }
-    await unlink(tombstone);
-    await syncDirectory(directory);
-    return true;
-  } finally {
-    await unlink(reaper).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    });
+  const current = await readContendedOwner(canonical);
+  if (current === undefined || current.token !== observed.token) return false;
+  if (
+    now() - current.acquiredAtMs < staleMs ||
+    isProcessAlive(current.pid) !== false
+  ) {
+    return false;
   }
+  const tombstone = join(
+    directory,
+    `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
+  );
+  try {
+    await rename(canonical, tombstone);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  const moved = await readOwner(tombstone);
+  if (moved.token !== current.token) {
+    throw new LedgerError(
+      "LOCK_CORRUPT",
+      "Lock ownership changed during stale recovery",
+      { expectedToken: current.token, actualToken: moved.token },
+    );
+  }
+  await unlink(tombstone);
+  await syncDirectory(directory);
+  return true;
 }
 
 export async function acquireFileLock(

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -297,6 +299,83 @@ describe("evidence-backed reconciliation", () => {
     expect(
       (await ledger.status()).attempts.get(attempt.attemptId),
     ).toMatchObject({ status: "INCONCLUSIVE", effectiveCostMicros: 100n });
+  });
+
+  it("allows a fenced handover after timeout once the dispatch owner exits", async () => {
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+    const ownerPid = child.pid;
+    if (ownerPid === undefined) throw new Error("child PID was unavailable");
+    await once(child, "exit");
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-timeout-handover",
+      runId: "run-1",
+      estimatedCostMicros: 100,
+      provider: {
+        providerId: "simulated",
+        accountScope: "tenant-a",
+        lookupKey: "lookup-timeout-handover",
+      },
+      policy: { mode: "latest" },
+    });
+    await ledger.store.transact(async (transaction) => {
+      await transaction.append([
+        {
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 1,
+          eventId: "evt_dead_dispatch",
+          type: "call_dispatched",
+          recordedAt: new Date().toISOString(),
+          payload: { attemptId: attempt.attemptId, ownerPid },
+        },
+        {
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 2,
+          eventId: "evt_dead_timeout",
+          type: "call_inconclusive",
+          recordedAt: new Date().toISOString(),
+          payload: { attemptId: attempt.attemptId, reason: "timeout" },
+        },
+      ]);
+    });
+
+    await ledger.markInconclusive({
+      attemptId: attempt.attemptId,
+      reason: "process_handover",
+    });
+    const proof = await ledger.recordEvidence({
+      attemptId: attempt.attemptId,
+      kind: "transport_log",
+      provider: attempt.provider,
+      reference: "transport-log:no-send-after-worker-exit",
+      digest: digest("dead owner no send"),
+      recordedBy: "operator:alice",
+    });
+    await ledger.resolve({
+      attemptId: attempt.attemptId,
+      decision: {
+        outcome: "not_sent",
+        decidedBy: "operator",
+        actor: "operator:alice",
+        rationale: "Exited owner and transport log prove no send",
+        evidenceIds: [proof],
+        costMicros: 0,
+      },
+    });
+    await expect(
+      ledger.reserve({
+        logicalKey: "logical-timeout-handover",
+        runId: "run-1",
+        estimatedCostMicros: 1,
+        provider: {
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: "lookup-timeout-handover-retry",
+        },
+        policy: { mode: "latest" },
+      }),
+    ).resolves.toMatchObject({ attemptNumber: 2 });
   });
 
   it("refuses evidence bound to a different provider account", async () => {

@@ -8,6 +8,7 @@ import {
   moneyMicrosSchema,
   providerIdentitySchema,
   resolutionDecisionSchema,
+  timestampSchema,
   type Policy,
   type ProviderIdentity,
   type ResolutionDecision,
@@ -60,7 +61,14 @@ function reservationDeadline(nowMs: number, ttlMs: number): string {
       "reservationTtlMs produces an unrepresentable expiry deadline",
     );
   }
-  return new Date(deadlineMs).toISOString();
+  const deadline = new Date(deadlineMs).toISOString();
+  if (!timestampSchema.safeParse(deadline).success) {
+    throw new LedgerError(
+      "VALIDATION_ERROR",
+      "reservationTtlMs produces an expiry outside the event timestamp format",
+    );
+  }
+  return deadline;
 }
 
 const evidenceInputSchema = z

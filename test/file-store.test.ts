@@ -550,6 +550,59 @@ describe("FileLedgerStore verification", () => {
     });
   });
 
+  it("rejects a UTF-8 BOM inserted at the start of an event line", async () => {
+    const { directory, store } = await seeded();
+    const logPath = join(directory, "ledger.jsonl");
+    const log = await readFile(logPath);
+    const secondLine = log.indexOf(0x0a) + 1;
+    await writeFile(
+      logPath,
+      Buffer.concat([
+        log.subarray(0, secondLine),
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        log.subarray(secondLine),
+      ]),
+    );
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 2,
+    });
+  });
+
+  it("waits for an active genesis publication before verifying", async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await writeFile(join(directory, "ledger.jsonl"), "", "utf8");
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: process.pid,
+        token: "initializing",
+        acquiredAtMs: Date.now(),
+      }),
+      "utf8",
+    );
+
+    const verification = store.verify();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await writeFile(
+      join(directory, "head.json"),
+      `${JSON.stringify({
+        schemaVersion: 1,
+        sequence: 0,
+        headHash: GENESIS_HASH,
+      })}\n`,
+      "utf8",
+    );
+    await unlink(join(directory, ".ledger.lock"));
+
+    await expect(verification).resolves.toMatchObject({
+      ok: true,
+      lineCount: 0,
+    });
+  });
+
   it("keeps read and verify snapshots coherent during policy writes", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });

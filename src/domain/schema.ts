@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const identifierSchema = z.string().min(1).max(256);
-const timestampSchema = z.iso.datetime({ offset: true });
+export const timestampSchema = z.iso.datetime({ offset: true });
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 
 export const moneyMicrosSchema = z
