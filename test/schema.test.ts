@@ -32,6 +32,7 @@ describe("ledger input schemas", () => {
   it("requires complete non-secret provider identity on reservations", () => {
     const base = {
       attemptId: "att_1",
+      attemptNumber: 1,
       logicalKey: "invoice-summary:42",
       runId: "run_1",
       estimatedCostMicros: 250,

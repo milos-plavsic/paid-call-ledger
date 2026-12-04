@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
@@ -74,21 +83,19 @@ async function syncDirectory(path: string): Promise<void> {
 }
 
 async function writeOwner(staging: string, owner: LockOwner): Promise<void> {
-  await mkdir(staging);
-  const ownerHandle = await open(join(staging, "owner.json"), "wx", 0o600);
+  const ownerHandle = await open(staging, "wx", 0o600);
   try {
     await ownerHandle.writeFile(`${JSON.stringify(owner)}\n`, "utf8");
     await ownerHandle.sync();
   } finally {
     await ownerHandle.close();
   }
-  await syncDirectory(staging);
 }
 
 async function readOwner(canonical: string): Promise<LockOwner> {
   let raw: string;
   try {
-    raw = await readFile(join(canonical, "owner.json"), "utf8");
+    raw = await readFile(canonical, "utf8");
   } catch (error) {
     throw new LedgerError(
       "LOCK_CORRUPT",
@@ -201,7 +208,7 @@ async function tryReap(
         { expectedToken: current.token, actualToken: moved.token },
       );
     }
-    await rm(tombstone, { recursive: true });
+    await unlink(tombstone);
     await syncDirectory(directory);
     return true;
   } finally {
@@ -238,13 +245,14 @@ export async function acquireFileLock(
   const owner: LockOwner = { pid, token, acquiredAtMs: now() };
   const startedAt = performance.now();
 
-  await mkdir(directory, { recursive: true });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeOwner(staging, owner);
 
   try {
     for (;;) {
       try {
-        await rename(staging, canonical);
+        await link(staging, canonical);
+        await unlink(staging);
         await syncDirectory(directory);
         const published = await readOwner(canonical);
         if (published.token !== token) {
@@ -288,7 +296,7 @@ export async function acquireFileLock(
                 await delay(randomDelay(1, 5));
               }
             }
-            await rm(tombstone, { recursive: true });
+            await unlink(tombstone);
             await syncDirectory(directory);
             released = true;
           },
@@ -331,7 +339,7 @@ export async function acquireFileLock(
       await delay(randomDelay(retryMinMs, retryMaxMs));
     }
   } catch (error) {
-    await rm(staging, { recursive: true, force: true });
+    await rm(staging, { force: true });
     throw error;
   }
 }

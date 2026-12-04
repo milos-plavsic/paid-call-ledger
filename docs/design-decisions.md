@@ -6,13 +6,13 @@ The log is both the durable source of truth and the audit history. Rebuilding st
 
 ## Checkpoint without two sources of financial truth
 
-`head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. The append protocol syncs the log first and publishes the checkpoint second. Recovery rolls a complete valid suffix forward. A partial unacknowledged batch is quarantined and truncated to the checkpoint boundary before a recovery event is appended. A shorter or divergent log is never repaired automatically.
+`head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. The append protocol syncs the log first and publishes the checkpoint second. Recovery syncs and rolls a complete valid suffix forward. For a partial unacknowledged batch, it first writes a durable `recovery.json` intent containing the checkpoint anchor and exact recovery event, then truncates and appends. A crash between any of those writes resumes the same intent; read-only operations never repair it. A shorter or divergent log is never repaired automatically.
 
 This detects final-line deletion, which a bare hash chain cannot detect. It does not stop an attacker who can rewrite both files and recompute hashes; external signed anchoring is the stronger deployment option.
 
 ## Local lock and its boundary
 
-Node 22 has no portable built-in advisory file-lock API suitable for this constraint set, and runtime dependencies are limited to Zod. The implementation therefore publishes a pre-populated owner directory with atomic rename. Stale reclamation requires age plus demonstrably absent local PID and uses a token-specific reaper marker. Ambiguous metadata fails closed. Transient Windows sharing violations receive bounded, ownership-revalidated retries.
+Node 22 has no portable built-in advisory file-lock API suitable for this constraint set, and runtime dependencies are limited to Zod. The implementation therefore writes a unique synced owner-metadata staging file and publishes it as the canonical lock with an exclusive hard link. Unlike rename, link creation fails when any canonical path already exists, including an empty path on POSIX. Stale reclamation requires age plus demonstrably absent local PID and uses a token-specific reaper marker. Ambiguous metadata fails closed. Transient Windows sharing violations receive bounded, ownership-revalidated retries.
 
 This is deliberately single-host. A database transaction/advisory lock is the appropriate replacement for containers with unrelated PID namespaces, network filesystems, or multiple machines.
 
@@ -31,6 +31,8 @@ Only undispatched reservations expire. A deadline makes a reservation eligible, 
 ## Reconciliation separates evidence from decisions
 
 An aggregate report may inform an operator but cannot prove one request. Provider responses and lookups can support measured settlement; `not_sent` requires lookup proof or explicit non-aggregate operator evidence. Every resolution records the source, actor, evidence IDs, rationale, and cost. `provider_response` is a separate source because an immediate adapter result is neither late, lookup-derived, nor an operator action.
+
+Provider call and lookup results cross strict discriminated-union schemas. Lookup evidence records the provider verdict, is bound to one attempt and its unique provider/account/key tuple, and uses a stable content-derived identifier. Automatic terminal reconciliation appends the evidence and resolution in one locked batch, making repeated lookup delivery idempotent.
 
 ## Explicit cap revisions
 

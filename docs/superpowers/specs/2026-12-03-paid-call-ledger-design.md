@@ -186,7 +186,7 @@ Recovery rules make the two writes monotonic instead of requiring impossible cro
 
 - Log equals checkpoint: normal.
 - Log has a complete, valid hash-chained suffix beyond checkpoint: the durable log wins and the checkpoint is advanced. This covers a crash after log sync but before checkpoint replacement and preserves idempotency if the caller never received success.
-- Log has an incomplete final byte suffix beyond the checkpoint: mutation startup quarantines the discarded bytes, truncates only back to the checkpoint boundary, syncs, then appends a `storage_recovered` event describing the byte count and SHA-256 digest. The read-only `verify` command reports this condition and never repairs it.
+- Log has an incomplete final byte suffix beyond the checkpoint: mutation startup quarantines the discarded bytes and durably publishes a recovery intent containing the checkpoint anchor and exact `storage_recovered` event before truncating. It then truncates to the acknowledged boundary, syncs, appends that event, and advances the checkpoint. A crash at any boundary resumes the same intent. Read-only status/verification report an incomplete recovery and never repair it.
 - Log is shorter than the checkpoint, or diverges at/before it: integrity failure; no mutation or automatic repair is allowed. A missing last line is reported at that expected line.
 - A missing checkpoint is accepted only for a brand-new empty ledger. Otherwise verification fails. Disaster recovery requires an explicit operator workflow; silently regenerating it would defeat final-line deletion detection.
 
@@ -198,9 +198,9 @@ The chain and checkpoint detect accidental corruption and edits limited to the l
 
 ## File locking
 
-The file store prepares a unique staging directory containing synced owner metadata (`pid`, random token, acquisition time), then atomically renames it to the canonical lock directory. This avoids a crash-created canonical lock with missing identity; abandoned staging directories are harmless and may be cleaned later. Contenders retry with bounded jitter until a configured timeout.
+The file store prepares a unique synced staging file containing owner metadata (`pid`, random token, acquisition time), then publishes it as the canonical lock using exclusive hard-link creation. Hard-link publication fails if any canonical path already exists, avoiding POSIX rename-over-empty-directory behavior and a crash-created lock with missing identity. Abandoned staging files are harmless and may be cleaned later. Contenders retry with bounded jitter until a configured timeout.
 
-A canonical lock is reclaimable only when its age exceeds the stale threshold and the recorded local PID is demonstrably absent. Before moving it, a contender atomically creates a token-specific reaper marker and re-reads the canonical token and liveness. Only that token's reaper may rename the canonical directory to a unique tombstone and delete it, preventing two stale observers from accidentally moving a newly acquired successor lock. A malformed canonical lock, PID-liveness uncertainty, or an abandoned reaper marker fails closed with an actionable operator error rather than risking concurrent writers.
+A canonical lock is reclaimable only when its age exceeds the stale threshold and the recorded local PID is demonstrably absent. Before moving it, a contender atomically creates a token-specific reaper marker and re-reads the canonical token and liveness. Only that token's reaper may rename the canonical file to a unique tombstone and delete it, preventing two stale observers from accidentally moving a newly acquired successor lock. A malformed canonical lock, PID-liveness uncertainty, or an abandoned reaper marker fails closed with an actionable operator error rather than risking concurrent writers.
 
 This is a single-host protocol. Network filesystems, containers with unrelated PID namespaces, and multiple machines are unsupported. Every operation releases the lock in `finally`; crashes are handled by stale-lock recovery.
 

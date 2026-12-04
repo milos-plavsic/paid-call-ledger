@@ -34,12 +34,7 @@ export type Policy = z.infer<typeof policySchema>;
 export const callReservedPayloadSchema = z
   .object({
     attemptId: identifierSchema,
-    attemptNumber: z
-      .number()
-      .int()
-      .positive()
-      .max(Number.MAX_SAFE_INTEGER)
-      .default(1),
+    attemptNumber: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     logicalKey: identifierSchema,
     runId: identifierSchema,
     estimatedCostMicros: moneyMicrosSchema,
@@ -127,6 +122,9 @@ const basePayloads = {
       windowStart: timestampSchema.optional(),
       windowEnd: timestampSchema.optional(),
       measuredCostMicros: moneyMicrosSchema.optional(),
+      verdict: z
+        .enum(["measured", "not_sent", "pending", "unknown"])
+        .optional(),
       reference: z.string().min(1).max(2_000),
       digest: hashSchema,
       recordedBy: identifierSchema,

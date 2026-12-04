@@ -15,7 +15,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "paid-call-ledger": "./dist/cli.js"
+    "paid-call-ledger": "./dist/bin.js"
   },
   "files": [
     "dist",

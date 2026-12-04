@@ -120,15 +120,12 @@ describe("FileLedgerStore durability", () => {
     "recovers a child process killed at %s to a valid durable state",
     async (stage) => {
       const directory = await tempDirectory();
-      const tsxCli = fileURLToPath(
-        new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url),
-      );
       const worker = fileURLToPath(
         new URL("./fixtures/store-crash-worker.ts", import.meta.url),
       );
       const child = spawn(
         process.execPath,
-        [tsxCli, worker, directory, stage],
+        ["--import", "tsx", worker, directory, stage],
         {
           stdio: ["ignore", "pipe", "pipe"],
         },
@@ -153,6 +150,7 @@ describe("FileLedgerStore durability", () => {
           retryMaxMs: 2,
         },
       });
+      await recovered.transact(async () => undefined);
       expect((await recovered.read()).ledgerId).toBe("ledger_1");
       await expect(recovered.verify()).resolves.toMatchObject({
         ok: true,
@@ -180,6 +178,7 @@ describe("FileLedgerStore durability", () => {
       "simulated crash",
     );
     const recovered = new FileLedgerStore({ directory });
+    await recovered.transact(async () => undefined);
     expect((await recovered.read()).ledgerId).toBe("ledger_1");
     await expect(recovered.verify()).resolves.toMatchObject({
       ok: true,
@@ -232,6 +231,40 @@ describe("FileLedgerStore durability", () => {
       ),
     ).toBe('{"partial":');
   });
+
+  it.each(["after_recovery_intent", "after_recovery_truncate"])(
+    "resumes partial-log recovery after a crash at %s",
+    async (faultStage) => {
+      const directory = await tempDirectory();
+      const seed = new FileLedgerStore({ directory });
+      await appendEvents(seed, [initialization()]);
+      await appendFile(join(directory, "ledger.jsonl"), '{"partial":', "utf8");
+
+      const crashing = new FileLedgerStore({
+        directory,
+        faultInjector: (stage) => {
+          if ((stage as string) === faultStage) throw new Error("crash");
+        },
+      });
+      await expect(crashing.transact(async () => undefined)).rejects.toThrow(
+        "crash",
+      );
+      await expect(crashing.verify()).resolves.toMatchObject({ ok: false });
+      await expect(crashing.read()).rejects.toMatchObject({
+        code: "INTEGRITY_ERROR",
+      });
+
+      const recovered = new FileLedgerStore({ directory });
+      await recovered.transact(async () => undefined);
+      await expect(recovered.verify()).resolves.toMatchObject({
+        ok: true,
+        lineCount: 2,
+        checkpointLag: 0,
+      });
+      const state = await recovered.read();
+      expect(state.ledgerId).toBe("ledger_1");
+    },
+  );
 
   it("fails when a nonempty log has no trusted checkpoint", async () => {
     const directory = await tempDirectory();

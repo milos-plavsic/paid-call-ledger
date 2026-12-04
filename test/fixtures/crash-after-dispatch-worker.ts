@@ -31,7 +31,11 @@ if (directory === undefined || ready === undefined) {
   await ledger.markDispatched({ attemptId: attempt.attemptId });
   await writeFile(
     ready,
-    JSON.stringify({ attemptId: attempt.attemptId, lookupKey }),
+    JSON.stringify({
+      attemptId: attempt.attemptId,
+      lookupKey,
+      pid: process.pid,
+    }),
     "utf8",
   );
   setInterval(() => undefined, 1_000);

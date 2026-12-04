@@ -16,6 +16,10 @@ export type ProviderCallResult<Response> =
       readonly reason: string;
     };
 
+import { z } from "zod";
+
+import { moneyMicrosSchema } from "./domain/schema.js";
+
 export interface ProviderCallInput<Request> {
   readonly request: Request;
   readonly lookupKey: string;
@@ -65,3 +69,39 @@ export class AmbiguousProviderError extends Error {
     this.name = "AmbiguousProviderError";
   }
 }
+
+export const providerCallResultSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("success"),
+      response: z.unknown(),
+      costMicros: moneyMicrosSchema,
+      reference: z.string().min(1).max(2_000),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("not_sent"),
+      reference: z.string().min(1).max(2_000),
+      reason: z.string().min(1).max(2_000),
+    })
+    .strict(),
+]);
+
+export const lookupResultSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("measured"),
+      costMicros: moneyMicrosSchema,
+      reference: z.string().min(1).max(2_000),
+    })
+    .strict(),
+  ...(["not_sent", "pending", "unknown"] as const).map((kind) =>
+    z
+      .object({
+        kind: z.literal(kind),
+        reference: z.string().min(1).max(2_000),
+      })
+      .strict(),
+  ),
+]);

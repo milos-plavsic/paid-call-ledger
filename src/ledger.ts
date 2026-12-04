@@ -3,11 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { LedgerError } from "./domain/errors.js";
-import {
-  exposureFor,
-  type AttemptState,
-  type LedgerState,
-} from "./domain/replay.js";
+import type { AttemptState, LedgerState } from "./domain/replay.js";
 import {
   moneyMicrosSchema,
   providerIdentitySchema,
@@ -18,7 +14,11 @@ import {
   type UnhashedLedgerEvent,
 } from "./domain/schema.js";
 import type { LedgerStore, VerificationResult } from "./store/types.js";
-import { hasLookup, type ProviderAdapter } from "./reconciler.js";
+import {
+  hasLookup,
+  lookupResultSchema,
+  type ProviderAdapter,
+} from "./reconciler.js";
 
 const identifierSchema = z.string().min(1).max(256);
 const currencySchema = z.string().regex(/^[A-Z]{3}$/u);
@@ -67,6 +67,7 @@ const evidenceInputSchema = z
     windowStart: z.iso.datetime({ offset: true }).optional(),
     windowEnd: z.iso.datetime({ offset: true }).optional(),
     measuredCostMicros: moneyMicrosSchema.optional(),
+    verdict: z.enum(["measured", "not_sent", "pending", "unknown"]).optional(),
     reference: z.string().min(1).max(2_000),
     digest: z.string().regex(/^[a-f0-9]{64}$/u),
     recordedBy: identifierSchema,
@@ -132,6 +133,33 @@ function isExpiryDue(attempt: AttemptState, nowMs: number): boolean {
   );
 }
 
+function sameProviderIdentity(
+  left: ProviderIdentity,
+  right: ProviderIdentity,
+): boolean {
+  return (
+    left.providerId === right.providerId &&
+    left.accountScope === right.accountScope &&
+    left.lookupKey === right.lookupKey
+  );
+}
+
+function assertProviderIdentityUnused(
+  state: LedgerState,
+  provider: ProviderIdentity,
+): void {
+  const existing = [...state.attempts.values()].find((attempt) =>
+    sameProviderIdentity(attempt.provider, provider),
+  );
+  if (existing !== undefined) {
+    throw new LedgerError(
+      "IDEMPOTENCY_CONFLICT",
+      "The provider lookup identity is already assigned to another attempt",
+      { attemptId: existing.attemptId },
+    );
+  }
+}
+
 function effectiveExposure(
   state: LedgerState,
   filter: { readonly runId?: string; readonly utcDay?: string },
@@ -188,7 +216,7 @@ export class PaidCallLedger {
       await transaction.append([
         {
           schemaVersion: 1,
-          sequence: 1,
+          sequence: transaction.state.eventCount + 1,
           eventId: this.#idFactory("evt"),
           type: "ledger_initialized",
           recordedAt: this.#clock().toISOString(),
@@ -243,6 +271,7 @@ export class PaidCallLedger {
     return this.store.transact(async (transaction) => {
       const state = transaction.state;
       const policy = currentPolicy(state);
+      assertProviderIdentityUnused(state, parsed.provider);
       if (
         parsed.policy.mode === "exact" &&
         parsed.policy.revision !== policy.revision
@@ -442,8 +471,12 @@ export class PaidCallLedger {
           existing.attemptId === parsed.attemptId &&
           existing.kind === parsed.kind &&
           existing.measuredCostMicros === parsed.measuredCostMicros &&
+          existing.verdict === parsed.verdict &&
+          existing.windowStart === parsed.windowStart &&
+          existing.windowEnd === parsed.windowEnd &&
           existing.reference === parsed.reference &&
           existing.digest === parsed.digest &&
+          existing.recordedBy === parsed.recordedBy &&
           sameProvider
         ) {
           return evidenceId;
@@ -479,6 +512,9 @@ export class PaidCallLedger {
             ...(parsed.measuredCostMicros === undefined
               ? {}
               : { measuredCostMicros: parsed.measuredCostMicros }),
+            ...(parsed.verdict === undefined
+              ? {}
+              : { verdict: parsed.verdict }),
             reference: parsed.reference,
             digest: parsed.digest,
             recordedBy: parsed.recordedBy,
@@ -530,20 +566,19 @@ export class PaidCallLedger {
           );
         }
         if (
-          item.attemptId !== undefined &&
+          parsed.decision.outcome !== "settled_assumed" &&
           item.attemptId !== attempt.attemptId
         ) {
           throw new LedgerError(
             "RECONCILIATION_EVIDENCE_REQUIRED",
-            "Resolution evidence belongs to another attempt",
+            "Resolution evidence is not bound to this attempt",
             { evidenceId, attemptId: item.attemptId },
           );
         }
         if (
-          item.provider !== undefined &&
-          (item.provider.providerId !== attempt.provider.providerId ||
-            item.provider.accountScope !== attempt.provider.accountScope ||
-            item.provider.lookupKey !== attempt.provider.lookupKey)
+          parsed.decision.outcome !== "settled_assumed" &&
+          (item.provider === undefined ||
+            !sameProviderIdentity(item.provider, attempt.provider))
         ) {
           throw new LedgerError(
             "RECONCILIATION_EVIDENCE_REQUIRED",
@@ -560,6 +595,7 @@ export class PaidCallLedger {
             (item.kind === "provider_response" ||
               item.kind === "late_response" ||
               item.kind === "provider_lookup") &&
+            item.verdict === "measured" &&
             item.measuredCostMicros === parsed.decision.costMicros,
         );
         if (!measured) {
@@ -579,10 +615,11 @@ export class PaidCallLedger {
         const supportsNotSent = evidence.some(
           (item) =>
             (parsed.decision.decidedBy === "provider_lookup" &&
-              item.kind === "provider_lookup") ||
+              item.kind === "provider_lookup" &&
+              item.verdict === "not_sent") ||
             (parsed.decision.decidedBy === "provider_response" &&
-              (item.kind === "provider_response" ||
-                item.kind === "transport_log")) ||
+              item.kind === "provider_response" &&
+              item.verdict === "not_sent") ||
             (parsed.decision.decidedBy === "operator" &&
               (item.kind === "operator_attestation" ||
                 item.kind === "transport_log")),
@@ -646,53 +683,125 @@ export class PaidCallLedger {
     }
     if (!hasLookup(input.adapter)) return { status: "manual_required" };
 
-    const result = await input.adapter.lookup({
+    const rawResult = await input.adapter.lookup({
       attemptId: attempt.attemptId,
       logicalKey: attempt.logicalKey,
       lookupKey: attempt.provider.lookupKey,
     });
-    const evidenceId = await this.recordEvidence({
-      attemptId: attempt.attemptId,
-      kind: "provider_lookup",
-      provider: attempt.provider,
-      ...(result.kind === "measured"
-        ? { measuredCostMicros: result.costMicros }
-        : {}),
-      reference: result.reference,
-      digest: createHash("sha256")
-        .update(JSON.stringify(result), "utf8")
-        .digest("hex"),
-      recordedBy: `reconciler:${input.adapter.providerId}`,
-    });
-    if (result.kind === "pending" || result.kind === "unknown") {
-      return { status: result.kind };
+    const parsedResult = lookupResultSchema.safeParse(rawResult);
+    if (!parsedResult.success) {
+      throw new LedgerError(
+        "VALIDATION_ERROR",
+        "Provider returned an invalid lookup result",
+      );
     }
-    if (result.kind === "measured") {
-      await this.resolve({
-        attemptId: attempt.attemptId,
-        decision: {
-          outcome: "settled_measured",
-          decidedBy: "provider_lookup",
-          actor: `reconciler:${input.adapter.providerId}`,
-          rationale: "Provider lookup returned measured usage",
-          evidenceIds: [evidenceId],
-          costMicros: result.costMicros,
-        },
-      });
-      return { status: "resolved", outcome: "settled_measured" };
-    }
-    await this.resolve({
-      attemptId: attempt.attemptId,
-      decision: {
-        outcome: "not_sent",
-        decidedBy: "provider_lookup",
-        actor: `reconciler:${input.adapter.providerId}`,
-        rationale: "Provider lookup proved the request was not sent",
-        evidenceIds: [evidenceId],
-        costMicros: 0,
-      },
+    const result = parsedResult.data;
+    const digest = createHash("sha256")
+      .update(JSON.stringify(result), "utf8")
+      .digest("hex");
+    const evidenceId = `ev_lookup_${createHash("sha256")
+      .update(`${attempt.attemptId}:${digest}`, "utf8")
+      .digest("hex")
+      .slice(0, 48)}`;
+    return this.store.transact(async (transaction) => {
+      const current = transaction.state.attempts.get(attempt.attemptId);
+      if (current === undefined) {
+        throw new LedgerError("NOT_FOUND", "Attempt was not found", {
+          attemptId: attempt.attemptId,
+        });
+      }
+      if (!sameProviderIdentity(current.provider, attempt.provider)) {
+        throw new LedgerError(
+          "RECONCILIATION_EVIDENCE_REQUIRED",
+          "Attempt provider identity changed during reconciliation",
+        );
+      }
+      const events: UnhashedLedgerEvent[] = [];
+      const existingEvidence = transaction.state.evidence.get(evidenceId);
+      if (existingEvidence === undefined) {
+        events.push({
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + 1,
+          eventId: this.#idFactory("evt"),
+          type: "evidence_recorded",
+          recordedAt: this.#clock().toISOString(),
+          payload: {
+            evidenceId,
+            attemptId: current.attemptId,
+            kind: "provider_lookup",
+            provider: current.provider,
+            ...(result.kind === "measured"
+              ? { measuredCostMicros: result.costMicros }
+              : {}),
+            verdict: result.kind,
+            reference: result.reference,
+            digest,
+            recordedBy: `reconciler:${input.adapter.providerId}`,
+          },
+        });
+      } else if (
+        existingEvidence.attemptId !== current.attemptId ||
+        existingEvidence.kind !== "provider_lookup" ||
+        existingEvidence.verdict !== result.kind ||
+        existingEvidence.reference !== result.reference ||
+        existingEvidence.digest !== digest ||
+        existingEvidence.measuredCostMicros !==
+          (result.kind === "measured" ? result.costMicros : undefined) ||
+        existingEvidence.provider === undefined ||
+        !sameProviderIdentity(existingEvidence.provider, current.provider)
+      ) {
+        throw new LedgerError(
+          "IDEMPOTENCY_CONFLICT",
+          "Stable lookup evidence identifier has different contents",
+          { evidenceId },
+        );
+      }
+
+      if (result.kind === "pending" || result.kind === "unknown") {
+        await transaction.append(events);
+        return { status: result.kind };
+      }
+      const decision: ResolutionDecision =
+        result.kind === "measured"
+          ? {
+              outcome: "settled_measured",
+              decidedBy: "provider_lookup",
+              actor: `reconciler:${input.adapter.providerId}`,
+              rationale: "Provider lookup returned measured usage",
+              evidenceIds: [evidenceId],
+              costMicros: result.costMicros,
+            }
+          : {
+              outcome: "not_sent",
+              decidedBy: "provider_lookup",
+              actor: `reconciler:${input.adapter.providerId}`,
+              rationale: "Provider lookup proved the request was not sent",
+              evidenceIds: [evidenceId],
+              costMicros: 0,
+            };
+      if (current.decision !== undefined) {
+        if (JSON.stringify(current.decision) !== JSON.stringify(decision)) {
+          throw new LedgerError(
+            "CONFLICTING_RESOLUTION",
+            "Attempt is already resolved with a different decision",
+            { attemptId: current.attemptId },
+          );
+        }
+      } else {
+        events.push({
+          schemaVersion: 1,
+          sequence: transaction.state.eventCount + events.length + 1,
+          eventId: this.#idFactory("evt"),
+          type: "call_resolved",
+          recordedAt: this.#clock().toISOString(),
+          payload: { attemptId: current.attemptId, decision },
+        });
+      }
+      await transaction.append(events);
+      return result.kind === "measured"
+        ? { status: "resolved", outcome: "settled_measured" }
+        : { status: "resolved", outcome: "not_sent" };
     });
-    return { status: "resolved", outcome: "not_sent" };
   }
 
   public async authorizeAndReserveRetry(input: {
@@ -743,10 +852,28 @@ export class PaidCallLedger {
         );
       }
       const key = state.logicalKeys.get(attempt.logicalKey);
-      if (key?.latestAttemptNumber !== attempt.attemptNumber) {
+      const attemptsForKey = [...state.attempts.values()].filter(
+        (candidate) => candidate.logicalKey === attempt.logicalKey,
+      );
+      const latestInconclusive = attemptsForKey
+        .filter((candidate) => candidate.status === "INCONCLUSIVE")
+        .sort((left, right) => right.attemptNumber - left.attemptNumber)[0];
+      const laterBlocking = attemptsForKey.some(
+        (candidate) =>
+          candidate.attemptNumber > attempt.attemptNumber &&
+          (candidate.status === "RESERVED" ||
+            candidate.status === "DISPATCHED" ||
+            candidate.status === "INCONCLUSIVE" ||
+            (candidate.status === "SETTLED" &&
+              candidate.decision?.outcome !== "not_sent")),
+      );
+      if (
+        latestInconclusive?.attemptId !== attempt.attemptId ||
+        laterBlocking
+      ) {
         throw new LedgerError(
           "IDEMPOTENCY_CONFLICT",
-          "Retry authorization must target the latest attempt",
+          "Retry authorization must target the latest unresolved attempt and cannot bypass a later charge or active attempt",
           { attemptId: attempt.attemptId },
         );
       }
@@ -760,6 +887,7 @@ export class PaidCallLedger {
         }
       }
       const policy = currentPolicy(state);
+      assertProviderIdentityUnused(state, parsed.reservation.provider);
       if (
         parsed.reservation.policy.mode === "exact" &&
         parsed.reservation.policy.revision !== policy.revision
@@ -826,7 +954,8 @@ export class PaidCallLedger {
         recordedAt: now.toISOString(),
         payload: {
           attemptId: nextAttemptId,
-          attemptNumber: attempt.attemptNumber + 1,
+          attemptNumber:
+            (key?.latestAttemptNumber ?? attempt.attemptNumber) + 1,
           logicalKey: attempt.logicalKey,
           runId: parsed.reservation.runId,
           estimatedCostMicros: parsed.reservation.estimatedCostMicros,
@@ -870,18 +999,22 @@ export class PaidCallLedger {
     const state = await this.store.read();
     const now = this.#clock();
     const currentUtcDay = now.toISOString().slice(0, 10);
-    const runIds = new Set(
-      [...state.attempts.values()].map((attempt) => attempt.runId),
-    );
-    const runExposureMicros = new Map(
-      [...runIds].map((runId) => [runId, exposureFor(state, { runId })]),
-    );
-    const currentDayExposureMicros = exposureFor(state, {
-      utcDay: currentUtcDay,
-    });
-    const expiryEligibleAttemptIds = [...state.attempts.values()]
-      .filter((attempt) => isExpiryDue(attempt, now.getTime()))
-      .map((attempt) => attempt.attemptId);
+    const runExposureMicros = new Map<string, bigint>();
+    const expiryEligibleAttemptIds: string[] = [];
+    let currentDayExposureMicros = 0n;
+    for (const attempt of state.attempts.values()) {
+      if (isExpiryDue(attempt, now.getTime())) {
+        expiryEligibleAttemptIds.push(attempt.attemptId);
+      }
+      runExposureMicros.set(
+        attempt.runId,
+        (runExposureMicros.get(attempt.runId) ?? 0n) +
+          attempt.effectiveCostMicros,
+      );
+      if (attempt.reservedAt.slice(0, 10) === currentUtcDay) {
+        currentDayExposureMicros += attempt.effectiveCostMicros;
+      }
+    }
     const overCap =
       state.policy !== undefined &&
       (currentDayExposureMicros > BigInt(state.policy.dayCapMicros) ||

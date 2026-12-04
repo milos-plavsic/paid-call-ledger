@@ -46,9 +46,54 @@ export interface EvidenceState {
     | "operator_attestation"
     | "transport_log";
   readonly measuredCostMicros?: number;
+  readonly verdict?: "measured" | "not_sent" | "pending" | "unknown";
   readonly provider?: ProviderIdentity;
+  readonly windowStart?: string;
+  readonly windowEnd?: string;
   readonly reference: string;
   readonly digest: string;
+  readonly recordedBy: string;
+}
+
+function recomputeLogicalKey(state: LedgerState, logicalKey: string): void {
+  const attempts = [...state.attempts.values()].filter(
+    (attempt) => attempt.logicalKey === logicalKey,
+  );
+  if (attempts.length === 0) return;
+  const latestAttemptNumber = Math.max(
+    ...attempts.map((attempt) => attempt.attemptNumber),
+  );
+  let reservationPermission: ReservationPermission;
+  if (
+    attempts.some(
+      (attempt) =>
+        attempt.status === "RESERVED" || attempt.status === "DISPATCHED",
+    )
+  ) {
+    reservationPermission = "blocked_active";
+  } else if (
+    attempts.some(
+      (attempt) => attempt.status === "INCONCLUSIVE" && attempt.retryAuthorized,
+    )
+  ) {
+    reservationPermission = "allowed_authorized";
+  } else if (attempts.some((attempt) => attempt.status === "INCONCLUSIVE")) {
+    reservationPermission = "blocked_active";
+  } else if (
+    attempts.some(
+      (attempt) =>
+        attempt.status === "SETTLED" &&
+        attempt.decision?.outcome !== "not_sent",
+    )
+  ) {
+    reservationPermission = "blocked_charged";
+  } else {
+    reservationPermission = "allowed_safe";
+  }
+  state.logicalKeys.set(logicalKey, {
+    latestAttemptNumber,
+    reservationPermission,
+  });
 }
 
 export interface LedgerState {
@@ -114,11 +159,8 @@ function applyEvent(
 ): void {
   switch (event.type) {
     case "ledger_initialized": {
-      if (line !== 1 || state.ledgerId !== undefined) {
-        throw transitionError(
-          "Ledger must be initialized exactly once at line 1",
-          line,
-        );
+      if (state.ledgerId !== undefined) {
+        throw transitionError("Ledger must be initialized exactly once", line);
       }
       state.ledgerId = event.payload.ledgerId;
       state.currency = event.payload.currency;
@@ -168,10 +210,18 @@ function applyEvent(
         effectiveCostMicros: BigInt(event.payload.estimatedCostMicros),
         retryAuthorized: false,
       });
-      state.logicalKeys.set(event.payload.logicalKey, {
-        latestAttemptNumber: event.payload.attemptNumber,
-        reservationPermission: "blocked_active",
-      });
+      if (key?.reservationPermission === "allowed_authorized") {
+        const authorized = [...state.attempts.values()]
+          .filter(
+            (attempt) =>
+              attempt.logicalKey === event.payload.logicalKey &&
+              attempt.status === "INCONCLUSIVE" &&
+              attempt.retryAuthorized,
+          )
+          .sort((left, right) => right.attemptNumber - left.attemptNumber)[0];
+        if (authorized !== undefined) authorized.retryAuthorized = false;
+      }
+      recomputeLogicalKey(state, event.payload.logicalKey);
       return;
     }
     case "call_dispatched": {
@@ -204,9 +254,19 @@ function applyEvent(
         ...(event.payload.provider === undefined
           ? {}
           : { provider: event.payload.provider }),
+        ...(event.payload.windowStart === undefined
+          ? {}
+          : { windowStart: event.payload.windowStart }),
+        ...(event.payload.windowEnd === undefined
+          ? {}
+          : { windowEnd: event.payload.windowEnd }),
         ...(event.payload.measuredCostMicros === undefined
           ? {}
           : { measuredCostMicros: event.payload.measuredCostMicros }),
+        ...(event.payload.verdict === undefined
+          ? {}
+          : { verdict: event.payload.verdict }),
+        recordedBy: event.payload.recordedBy,
       });
       return;
     }
@@ -239,11 +299,7 @@ function applyEvent(
       attempt.decision = decision;
       attempt.effectiveCostMicros =
         decision.outcome === "not_sent" ? 0n : BigInt(decision.costMicros);
-      state.logicalKeys.set(attempt.logicalKey, {
-        latestAttemptNumber: attempt.attemptNumber,
-        reservationPermission:
-          decision.outcome === "not_sent" ? "allowed_safe" : "blocked_charged",
-      });
+      recomputeLogicalKey(state, attempt.logicalKey);
       return;
     }
     case "retry_authorized": {
@@ -265,10 +321,7 @@ function applyEvent(
         }
       }
       attempt.retryAuthorized = true;
-      state.logicalKeys.set(attempt.logicalKey, {
-        latestAttemptNumber: attempt.attemptNumber,
-        reservationPermission: "allowed_authorized",
-      });
+      recomputeLogicalKey(state, attempt.logicalKey);
       return;
     }
     case "reservation_expired": {
@@ -276,10 +329,7 @@ function applyEvent(
       ensureStatus(attempt, ["RESERVED"], line);
       attempt.status = "EXPIRED";
       attempt.effectiveCostMicros = 0n;
-      state.logicalKeys.set(attempt.logicalKey, {
-        latestAttemptNumber: attempt.attemptNumber,
-        reservationPermission: "allowed_safe",
-      });
+      recomputeLogicalKey(state, attempt.logicalKey);
       return;
     }
     case "storage_recovered":

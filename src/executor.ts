@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { PaidCallLedger, PolicySelection } from "./ledger.js";
-import type { ProviderAdapter, ProviderCallResult } from "./reconciler.js";
+import { LedgerError } from "./domain/errors.js";
+import {
+  providerCallResultSchema,
+  type ProviderAdapter,
+  type ProviderCallResult,
+} from "./reconciler.js";
 
 export type PaidCallResult<Response> =
   | {
@@ -25,12 +30,21 @@ export interface ExecutePaidCallInput<Request, Response> {
   readonly onBackgroundError?: (error: unknown) => void;
 }
 
-function digestEvidence(
-  reference: string,
-  result: ProviderCallResult<unknown>,
-): string {
+function digestEvidence(result: ProviderCallResult<unknown>): string {
+  const billable =
+    result.kind === "success"
+      ? {
+          kind: result.kind,
+          costMicros: result.costMicros,
+          reference: result.reference,
+        }
+      : {
+          kind: result.kind,
+          reason: result.reason,
+          reference: result.reference,
+        };
   return createHash("sha256")
-    .update(JSON.stringify({ reference, result }), "utf8")
+    .update(JSON.stringify(billable), "utf8")
     .digest("hex");
 }
 
@@ -55,8 +69,9 @@ async function settleProviderResult<Response>(
     ...(result.kind === "success"
       ? { measuredCostMicros: result.costMicros }
       : {}),
+    verdict: result.kind === "success" ? "measured" : "not_sent",
     reference: result.reference,
-    digest: digestEvidence(result.reference, result),
+    digest: digestEvidence(result),
     recordedBy: `adapter:${provider.providerId}`,
   });
   if (result.kind === "success") {
@@ -91,6 +106,12 @@ async function settleProviderResult<Response>(
 export async function executePaidCall<Request, Response>(
   input: ExecutePaidCallInput<Request, Response>,
 ): Promise<PaidCallResult<Response>> {
+  if (!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs <= 0) {
+    throw new LedgerError(
+      "VALIDATION_ERROR",
+      "timeoutMs must be a positive safe integer",
+    );
+  }
   const attemptToken = (input.attemptTokenFactory ?? randomUUID)();
   const lookupKey = input.adapter.lookupKeyFor({
     logicalKey: input.logicalKey,
@@ -110,10 +131,23 @@ export async function executePaidCall<Request, Response>(
   });
   await input.ledger.markDispatched({ attemptId: reservation.attemptId });
 
-  const providerPromise = input.adapter.call({
-    request: input.request,
-    lookupKey,
-  });
+  const providerPromise = Promise.resolve()
+    .then(() =>
+      input.adapter.call({
+        request: input.request,
+        lookupKey,
+      }),
+    )
+    .then((result) => {
+      const parsed = providerCallResultSchema.safeParse(result);
+      if (!parsed.success) {
+        throw new LedgerError(
+          "VALIDATION_ERROR",
+          "Provider returned an invalid call result",
+        );
+      }
+      return parsed.data as ProviderCallResult<Response>;
+    });
   const timeout = Symbol("timeout");
   let timer: NodeJS.Timeout | undefined;
   const timeoutPromise = new Promise<typeof timeout>((resolve) => {

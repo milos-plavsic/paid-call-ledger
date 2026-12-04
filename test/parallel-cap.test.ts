@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,14 +45,29 @@ async function initializedLedger(directory: string): Promise<PaidCallLedger> {
   return ledger;
 }
 
+async function waitForLockContenders(
+  directory: string,
+  expectedCount: number,
+): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if (
+      (await readdir(directory)).filter((name) =>
+        name.startsWith(".ledger.lock.stage-"),
+      ).length >= expectedCount
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("reservation never reached the ledger lock");
+}
+
 describe("cross-process cap transactions", () => {
   it("allows exactly one of two callers when the day cap fits only one", async () => {
     const directory = await tempDirectory();
     await initializedLedger(directory);
     const gate = join(directory, "start.gate");
-    const tsxCli = fileURLToPath(
-      new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url),
-    );
     const worker = fileURLToPath(
       new URL("./fixtures/reserve-worker.ts", import.meta.url),
     );
@@ -61,7 +76,7 @@ describe("cross-process cap transactions", () => {
       new Promise<{ ok: boolean; code?: string }>((resolve, reject) => {
         const child = spawn(
           process.execPath,
-          [tsxCli, worker, directory, gate, suffix],
+          ["--import", "tsx", worker, directory, gate, suffix],
           { stdio: ["ignore", "pipe", "pipe"] },
         );
         let stdout = "";
@@ -129,7 +144,7 @@ describe("policy changes while a reservation waits for the lock", () => {
             ? { mode: "exact", revision: 1 }
             : { mode: "latest" },
       });
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await waitForLockContenders(directory, 1);
 
       const changer = new PaidCallLedger({
         store: new FileLedgerStore({
@@ -142,6 +157,7 @@ describe("policy changes while a reservation waits for the lock", () => {
         dayCapMicros: 200,
         reservationTtlMs: 60_000,
       });
+      await waitForLockContenders(directory, 2);
       await holder.release();
       await change;
 

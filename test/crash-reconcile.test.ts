@@ -50,15 +50,16 @@ describe.each([
     await mkdir(directory, { recursive: true });
     cleanup.push(directory);
     const ready = join(directory, "attempt-ready.json");
-    const tsxCli = fileURLToPath(
-      new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url),
-    );
     const worker = fileURLToPath(
       new URL("./fixtures/crash-after-dispatch-worker.ts", import.meta.url),
     );
-    const child = spawn(process.execPath, [tsxCli, worker, directory, ready], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", worker, directory, ready],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     let stderr = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
@@ -66,7 +67,9 @@ describe.each([
     const attempt = JSON.parse(await readFile(ready, "utf8")) as {
       attemptId: string;
       lookupKey: string;
+      pid: number;
     };
+    expect(attempt.pid).toBe(child.pid);
     child.kill("SIGKILL");
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);

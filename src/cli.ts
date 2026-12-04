@@ -1,7 +1,3 @@
-#!/usr/bin/env node
-
-import { pathToFileURL } from "node:url";
-
 import { z, ZodError } from "zod";
 
 import { LedgerError } from "./domain/errors.js";
@@ -195,6 +191,13 @@ async function runReconcile(
     ...(outcome === "settled_measured"
       ? { measuredCostMicros: costMicros }
       : {}),
+    ...(outcome === "settled_measured"
+      ? { verdict: "measured" as const }
+      : outcome === "not_sent" &&
+          (evidenceKind === "provider_response" ||
+            evidenceKind === "provider_lookup")
+        ? { verdict: "not_sent" as const }
+        : {}),
     reference,
     digest,
     recordedBy: actor,
@@ -285,11 +288,4 @@ export async function runCli(
     });
     return 1;
   }
-}
-
-const isMain =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
-  process.exitCode = await runCli(process.argv.slice(2));
 }

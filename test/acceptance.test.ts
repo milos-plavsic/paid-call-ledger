@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,9 +24,6 @@ import { acquireFileLock } from "../src/store/file-lock.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
 
 const cleanup: string[] = [];
-const tsxCli = fileURLToPath(
-  new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url),
-);
 
 async function tempDirectory(label: string): Promise<string> {
   const directory = join(
@@ -60,6 +64,24 @@ async function waitForFile(path: string): Promise<void> {
   }
 }
 
+async function waitForLockContenders(
+  directory: string,
+  expectedCount: number,
+): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if (
+      (await readdir(directory)).filter((name) =>
+        name.startsWith(".ledger.lock.stage-"),
+      ).length >= expectedCount
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("reservation never reached the ledger lock");
+}
+
 afterEach(async () => {
   await Promise.all(
     cleanup
@@ -80,7 +102,7 @@ describe("requested acceptance guarantees", () => {
       new Promise<{ ok: boolean; code?: string }>((resolve, reject) => {
         const child = spawn(
           process.execPath,
-          [tsxCli, worker, directory, gate, suffix],
+          ["--import", "tsx", worker, directory, gate, suffix],
           { stdio: ["ignore", "pipe", "pipe"] },
         );
         let stdout = "";
@@ -278,7 +300,7 @@ describe("requested acceptance guarantees", () => {
       );
       const child = spawn(
         process.execPath,
-        [tsxCli, worker, directory, ready],
+        ["--import", "tsx", worker, directory, ready],
         {
           stdio: "ignore",
         },
@@ -287,7 +309,9 @@ describe("requested acceptance guarantees", () => {
       const attempt = JSON.parse(await readFile(ready, "utf8")) as {
         attemptId: string;
         lookupKey: string;
+        pid: number;
       };
+      expect(attempt.pid).toBe(child.pid);
       child.kill("SIGKILL");
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));
       const ledger = new PaidCallLedger({
@@ -362,7 +386,7 @@ describe("requested acceptance guarantees", () => {
             ? { mode: "exact", revision: 1 }
             : { mode: "latest" },
       });
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await waitForLockContenders(directory, 1);
       const changer = new PaidCallLedger({
         store: new FileLedgerStore({
           directory,
@@ -374,6 +398,7 @@ describe("requested acceptance guarantees", () => {
         dayCapMicros: 200,
         reservationTtlMs: 60_000,
       });
+      await waitForLockContenders(directory, 2);
       await holder.release();
       await change;
       if (succeeds) {

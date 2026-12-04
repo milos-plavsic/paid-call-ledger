@@ -68,9 +68,8 @@ describe("acquireFileLock", () => {
   it("ignores staging debris left before lock publication", async () => {
     const directory = await tempDirectory();
     const staging = join(directory, ".ledger.lock.stage-abandoned");
-    await mkdir(staging);
     await writeFile(
-      join(staging, "owner.json"),
+      staging,
       JSON.stringify({ pid: 999_999, token: "abandoned", acquiredAtMs: 0 }),
     );
 
@@ -82,9 +81,8 @@ describe("acquireFileLock", () => {
   it("reclaims a stale lock only after proving its owner is absent", async () => {
     const directory = await tempDirectory();
     const canonical = join(directory, ".ledger.lock");
-    await mkdir(canonical);
     await writeFile(
-      join(canonical, "owner.json"),
+      canonical,
       JSON.stringify({
         pid: 424_242,
         token: "dead-owner",
@@ -105,8 +103,16 @@ describe("acquireFileLock", () => {
   it("fails closed when canonical owner metadata is malformed", async () => {
     const directory = await tempDirectory();
     const canonical = join(directory, ".ledger.lock");
-    await mkdir(canonical);
-    await writeFile(join(canonical, "owner.json"), "{not-json");
+    await writeFile(canonical, "{not-json");
+
+    await expect(
+      acquireFileLock({ directory, timeoutMs: 20 }),
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
+  });
+
+  it("never publishes over an existing empty canonical lock", async () => {
+    const directory = await tempDirectory();
+    await writeFile(join(directory, ".ledger.lock"), "");
 
     await expect(
       acquireFileLock({ directory, timeoutMs: 20 }),
@@ -116,7 +122,7 @@ describe("acquireFileLock", () => {
   it("does not release a successor whose token replaced its ownership", async () => {
     const directory = await tempDirectory();
     const lock = await acquireFileLock({ directory });
-    const ownerPath = join(directory, ".ledger.lock", "owner.json");
+    const ownerPath = join(directory, ".ledger.lock");
     const owner = JSON.parse(await readFile(ownerPath, "utf8")) as Record<
       string,
       unknown
@@ -137,9 +143,8 @@ describe("acquireFileLock", () => {
   it("fails closed when a token-specific reaper marker is abandoned", async () => {
     const directory = await tempDirectory();
     const canonical = join(directory, ".ledger.lock");
-    await mkdir(canonical);
     await writeFile(
-      join(canonical, "owner.json"),
+      canonical,
       JSON.stringify({
         pid: 424_242,
         token: "dead-owner",

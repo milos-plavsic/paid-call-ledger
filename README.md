@@ -35,10 +35,13 @@ Within one correctly protected local ledger directory on one host:
 - ESM
 
 ```sh
-npm install paid-call-ledger
+git clone https://github.com/milos-plavsic/paid-call-ledger.git
+cd paid-call-ledger
+npm ci
+npm run build
 ```
 
-The repository is currently the source of truth; publishing to npm is not part of this delivery.
+The repository is currently the source of truth; publishing to npm is not part of this delivery. Consumers can also install a tarball produced by `npm pack`.
 
 ## Quick start
 
@@ -97,6 +100,7 @@ Use a stable `logicalKey` for the business operation, not a random request ID. I
 A charged or inconclusive logical key remains blocked. `not_sent` and `EXPIRED` are safe zero-charge outcomes and permit the next numbered attempt. If an operator chooses to retry an unresolved attempt, use `authorizeAndReserveRetry`; it atomically records the evidence, actor/rationale, explicit double-charge acceptance, and the next reservation. The old attempt continues counting until separately reconciled.
 
 Low-level `reserve` callers must provide a provider ID, a non-secret account scope, and an attempt-specific lookup key. The high-level executor creates a new attempt token and asks the adapter to derive that key.
+The `(providerId, accountScope, lookupKey)` tuple is unique for the lifetime of a ledger, so reconciliation evidence cannot alias two attempts.
 
 ## Reconciliation
 
@@ -107,7 +111,7 @@ Evidence priority is:
 3. An aggregate usage report, which can bound cost but cannot attribute one call.
 4. An operator attestation and decision.
 
-`reconcileWith` checks the adapter's provider and account scope before lookup. A measured lookup resolves to `settled_measured`; proof of no send resolves to `not_sent`; pending/unknown evidence remains unresolved. An adapter without lookup returns `manual_required`.
+`reconcileWith` checks the adapter's provider and account scope before lookup and strictly validates the result. A measured lookup resolves to `settled_measured`; proof of no send resolves to `not_sent`; pending/unknown evidence remains unresolved. Lookup evidence uses a stable content-derived ID, and evidence plus a terminal resolution are appended in one locked batch, so retrying reconciliation is idempotent. An adapter without lookup returns `manual_required`.
 
 For manual work, call `recordEvidence` and then `resolve`, or use the CLI. Valid outcomes are:
 
@@ -141,10 +145,11 @@ The ledger directory contains:
 
 - `ledger.jsonl`: authoritative immutable event history.
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
-- `.ledger.lock`: short-lived local ownership directory.
+- `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
+- `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
-Append order is log write → log sync → temporary checkpoint write/sync → atomic checkpoint rename → directory sync where supported. A crash with a complete valid suffix rolls the checkpoint forward. An incomplete suffix beyond the checkpoint is quarantined, truncated to the acknowledged boundary, and followed by a `storage_recovered` event. Divergence at or before the checkpoint fails closed.
+Append order is log write → log sync → temporary checkpoint write/sync → atomic checkpoint rename → directory sync where supported. A crash with a complete valid suffix rolls the checkpoint forward only after syncing that suffix. An incomplete suffix is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. After a crash at any later boundary, the next mutating operation resumes that intent; read-only `status` and `verify` report it and never repair storage. Divergence at or before the checkpoint fails closed.
 
 Store the directory on a protected local filesystem. Back up `ledger.jsonl` and `head.json` together. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
 

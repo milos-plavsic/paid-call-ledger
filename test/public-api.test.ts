@@ -22,13 +22,13 @@ describe("built package surface", () => {
   });
 
   it("builds an executable ESM CLI entry", async () => {
-    const cli = await readFile(join("dist", "cli.js"), "utf8");
+    const cli = await readFile(join("dist", "bin.js"), "utf8");
     expect(cli.startsWith("#!/usr/bin/env node\n")).toBe(true);
     const packageJson = JSON.parse(await readFile("package.json", "utf8")) as {
       bin?: Record<string, string>;
       exports?: Record<string, unknown>;
     };
-    expect(packageJson.bin).toEqual({ "paid-call-ledger": "./dist/cli.js" });
+    expect(packageJson.bin).toEqual({ "paid-call-ledger": "./dist/bin.js" });
     expect(packageJson.exports).toHaveProperty(".");
   });
 });

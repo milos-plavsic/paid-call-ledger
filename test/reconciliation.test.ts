@@ -240,6 +240,7 @@ describe("evidence-backed reconciliation", () => {
       kind: "late_response",
       provider: attempt.provider,
       measuredCostMicros: 40,
+      verdict: "measured",
       reference: "late-response",
       digest: digest("late"),
       recordedBy: "executor",
@@ -265,6 +266,29 @@ describe("evidence-backed reconciliation", () => {
     ).rejects.toMatchObject({ code: "CONFLICTING_RESOLUTION" });
   });
 
+  it("rejects reuse of an evidence ID with different window metadata", async () => {
+    await ledger.recordEvidence({
+      evidenceId: "ev_window",
+      kind: "aggregate_usage",
+      windowStart: "2026-12-03T10:00:00.000Z",
+      windowEnd: "2026-12-03T11:00:00.000Z",
+      reference: "billing-hour",
+      digest: digest("window"),
+      recordedBy: "billing-importer",
+    });
+    await expect(
+      ledger.recordEvidence({
+        evidenceId: "ev_window",
+        kind: "aggregate_usage",
+        windowStart: "2026-12-03T09:00:00.000Z",
+        windowEnd: "2026-12-03T11:00:00.000Z",
+        reference: "billing-hour",
+        digest: digest("window"),
+        recordedBy: "billing-importer",
+      }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+  });
+
   it("automatically reconciles measured lookup and validates adapter identity", async () => {
     const attempt = await inconclusive();
     const adapter = new LookupSimulatedProvider({
@@ -286,6 +310,14 @@ describe("evidence-backed reconciliation", () => {
       (await ledger.status()).attempts.get(attempt.attemptId)
         ?.effectiveCostMicros,
     ).toBe(65n);
+    const eventCount = (await ledger.status()).eventCount;
+    await expect(
+      ledger.reconcileWith({ attemptId: attempt.attemptId, adapter }),
+    ).resolves.toMatchObject({
+      status: "resolved",
+      outcome: "settled_measured",
+    });
+    expect((await ledger.status()).eventCount).toBe(eventCount);
   });
 
   it("requires manual evidence when the adapter has no lookup capability", async () => {
