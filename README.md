@@ -118,7 +118,7 @@ For manual work, call `recordEvidence` and then `resolve`, or use the CLI. Valid
 
 - `settled_measured`: matching attempt-specific usage evidence is required.
 - `settled_assumed`: an operator conservatively charges exactly the reserved amount.
-- `not_sent`: provider lookup proof or an operator decision backed by non-aggregate transport/attestation evidence is required.
+- `not_sent`: provider lookup proof or an operator decision backed by non-aggregate transport/attestation evidence is required. After dispatch, an operator may release exposure only after a PID-fenced `process_handover`; a timeout reported by a still-live worker is not a terminal no-send proof. Use `settled_assumed` or explicit possible-double-charge retry authorization while that worker can still send.
 
 Raw prompts, responses, API keys, and arbitrary provider payloads are not persisted. Evidence stores references, redacted metadata, and SHA-256 digests; protecting the referenced evidence remains the operator's responsibility.
 
@@ -148,10 +148,13 @@ The ledger directory contains:
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
 - `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
 - `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
+- `.ledger.lock.reap-*` / `.ledger.lock.reap-claim-*`: internal stale-lock recovery metadata; a claim directory may remain after recovering a crashed reaper and is ignored by normal operation.
 - `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
-Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. After a crash at any later boundary, the next mutating operation resumes that intent. `status` and `verify` are lock-free, read-only inspections: they never create or repair storage, and status returns the last checkpointed state while an append is in progress. Divergence at or before the checkpoint fails closed.
+Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. A resumed recovery accepts only the quarantined bytes or a byte prefix of its exact recovery event; changed bytes fail closed. After a crash at any later boundary, the next mutating operation resumes that intent.
+
+`status` and `verify` are lock-free, read-only inspections: they never create or repair storage. They double-read checkpoint and intent generations and retry during an active mutation, so the returned view is internally coherent; status returns the last checkpointed state while an append is in progress. Windows sharing violations during atomic replacement and inspection receive bounded retries. Log lines must use the library's canonical UTF-8 JSON encoding, which makes duplicate properties and invalid UTF-8 integrity failures rather than parser-dependent interpretations. Divergence at or before the checkpoint fails closed.
 
 Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, and any present intent file together. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
 

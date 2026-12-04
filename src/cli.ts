@@ -167,6 +167,22 @@ async function runReconcile(
     .regex(/^[a-f0-9]{64}$/u)
     .parse(requireFlag(flags, "--evidence-digest"));
   const requestedCost = parseCost(flags.get("--cost-micros"));
+  if (
+    outcome === "not_sent" &&
+    requestedCost !== undefined &&
+    requestedCost !== 0
+  ) {
+    throw new CliUsageError("--cost-micros must be 0 for not_sent");
+  }
+  if (
+    outcome === "not_sent" &&
+    evidenceKind !== "operator_attestation" &&
+    evidenceKind !== "transport_log"
+  ) {
+    throw new CliUsageError(
+      "Manual not_sent reconciliation requires operator_attestation or transport_log evidence",
+    );
+  }
 
   const ledger = new PaidCallLedger({
     store: new FileLedgerStore({ directory }),

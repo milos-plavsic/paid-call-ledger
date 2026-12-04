@@ -406,6 +406,32 @@ describe("FileLedgerStore durability", () => {
     expect(await readFile(join(directory, "ledger.jsonl"))).toEqual(before);
   });
 
+  it("does not discard a tail that changed after recovery intent was written", async () => {
+    const directory = await tempDirectory();
+    const seed = new FileLedgerStore({ directory });
+    await appendEvents(seed, [initialization()]);
+    await appendFile(join(directory, "ledger.jsonl"), '{"original":', "utf8");
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_recovery_intent") throw new Error("crash");
+      },
+    });
+    await expect(crashing.transact(async () => undefined)).rejects.toThrow(
+      "crash",
+    );
+    const logPath = join(directory, "ledger.jsonl");
+    const firstLine = (await readFile(logPath, "utf8")).split("\n")[0];
+    await writeFile(logPath, `${firstLine}\n{"different":`, "utf8");
+    const before = await readFile(logPath);
+
+    const recovered = new FileLedgerStore({ directory });
+    await expect(
+      recovered.transact(async () => undefined),
+    ).rejects.toMatchObject({ code: "INTEGRITY_ERROR" });
+    expect(await readFile(logPath)).toEqual(before);
+  });
+
   it("fails when a nonempty log has no trusted checkpoint", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
@@ -499,6 +525,61 @@ describe("FileLedgerStore verification", () => {
     await expect(store.transact(async () => undefined)).rejects.toMatchObject({
       code: "INTEGRITY_ERROR",
       context: { line: 4 },
+    });
+  });
+
+  it("rejects duplicate JSON properties even when the parsed event hash matches", async () => {
+    const { directory, store } = await seeded();
+    const logPath = join(directory, "ledger.jsonl");
+    const lines = (await readFile(logPath, "utf8")).trimEnd().split("\n");
+    const firstLine = lines[0];
+    if (firstLine === undefined) throw new Error("seeded log is empty");
+    lines[0] = firstLine.replace(
+      '"schemaVersion":1',
+      '"schemaVersion":1,"schemaVersion":1',
+    );
+    await writeFile(logPath, `${lines.join("\n")}\n`, "utf8");
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 1,
+    });
+    await expect(store.read()).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 1 },
+    });
+  });
+
+  it("keeps read and verify snapshots coherent during policy writes", async () => {
+    const directory = await tempDirectory();
+    const store = new FileLedgerStore({ directory });
+    await appendEvents(store, [initialization(), policy(2, 1)]);
+    const errors: unknown[] = [];
+    let done = false;
+    const readers = Array.from({ length: 4 }, async () => {
+      while (!done) {
+        try {
+          await store.read();
+          const result = await store.verify();
+          if (!result.ok) errors.push(result);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    });
+    try {
+      for (let revision = 2; revision <= 16; revision += 1) {
+        await appendEvents(store, [policy(revision + 1, revision)]);
+      }
+    } finally {
+      done = true;
+      await Promise.all(readers);
+    }
+
+    expect(errors).toEqual([]);
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: true,
+      lineCount: 17,
     });
   });
 

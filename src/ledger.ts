@@ -22,6 +22,7 @@ import {
 
 const identifierSchema = z.string().min(1).max(256);
 const currencySchema = z.string().regex(/^[A-Z]{3}$/u);
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const policyInputSchema = z
   .object({
     runCapMicros: moneyMicrosSchema,
@@ -50,6 +51,17 @@ const reserveInputSchema = z
 
 export type PolicySelection = z.infer<typeof policySelectionSchema>;
 export type ReserveInput = z.infer<typeof reserveInputSchema>;
+
+function reservationDeadline(nowMs: number, ttlMs: number): string {
+  const deadlineMs = nowMs + ttlMs;
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs > MAX_DATE_MS) {
+    throw new LedgerError(
+      "VALIDATION_ERROR",
+      "reservationTtlMs produces an unrepresentable expiry deadline",
+    );
+  }
+  return new Date(deadlineMs).toISOString();
+}
 
 const evidenceInputSchema = z
   .object({
@@ -296,6 +308,8 @@ export class PaidCallLedger {
     const parsed = policyInputSchema.parse(input);
     return this.store.transact(async (transaction) => {
       assertInitialized(transaction.state);
+      const now = this.#clock();
+      reservationDeadline(now.getTime(), parsed.reservationTtlMs);
       const policy: Policy = {
         revision: (transaction.state.policy?.revision ?? 0) + 1,
         ...parsed,
@@ -306,7 +320,7 @@ export class PaidCallLedger {
           sequence: transaction.state.eventCount + 1,
           eventId: this.#idFactory("evt"),
           type: "policy_configured",
-          recordedAt: this.#clock().toISOString(),
+          recordedAt: now.toISOString(),
           payload: policy,
         },
       ]);
@@ -414,6 +428,7 @@ export class PaidCallLedger {
 
       const attemptId = this.#idFactory("att");
       const attemptNumber = (key?.latestAttemptNumber ?? 0) + 1;
+      const expiresAt = reservationDeadline(nowMs, policy.reservationTtlMs);
       const reservation: UnhashedLedgerEvent = {
         schemaVersion: 1,
         sequence: state.eventCount + expiryEvents.length + 1,
@@ -427,7 +442,7 @@ export class PaidCallLedger {
           runId: parsed.runId,
           estimatedCostMicros: parsed.estimatedCostMicros,
           reservedAt: now.toISOString(),
-          expiresAt: new Date(nowMs + policy.reservationTtlMs).toISOString(),
+          expiresAt,
           policyRevision: policy.revision,
           provider: parsed.provider,
         },
@@ -653,7 +668,6 @@ export class PaidCallLedger {
           { attemptId: parsed.attemptId },
         );
       }
-
       const evidence = parsed.decision.evidenceIds.map((evidenceId) => {
         const item = transaction.state.evidence.get(evidenceId);
         if (item === undefined) {
@@ -729,6 +743,18 @@ export class PaidCallLedger {
           throw new LedgerError(
             "RECONCILIATION_EVIDENCE_REQUIRED",
             "Not-sent resolution requires lookup proof or explicit non-aggregate attestation",
+          );
+        }
+        if (
+          parsed.decision.decidedBy === "operator" &&
+          attempt.status !== "RESERVED" &&
+          (attempt.status !== "INCONCLUSIVE" ||
+            attempt.inconclusiveReason !== "process_handover")
+        ) {
+          throw new LedgerError(
+            "INVALID_TRANSITION",
+            "Operator not-sent decisions after dispatch require a fenced process handover",
+            { attemptId: attempt.attemptId, status: attempt.status },
           );
         }
       }

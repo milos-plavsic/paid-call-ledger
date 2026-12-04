@@ -191,11 +191,59 @@ describe("paid-call-ledger CLI", () => {
       "--evidence-digest",
       "a".repeat(64),
     ]);
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
     expect(JSON.parse(result.stderr)).toMatchObject({
-      code: "RECONCILIATION_EVIDENCE_REQUIRED",
+      code: "CLI_USAGE",
     });
   });
+
+  it.each([
+    ["nonzero cost", "transport_log", "7"],
+    ["provider lookup evidence", "provider_lookup", "0"],
+  ] as const)(
+    "rejects incompatible not_sent flags before recording %s",
+    async (_case, evidenceKind, cost) => {
+      const { directory, ledger } = await fixture();
+      const attempt = await ledger.reserve({
+        logicalKey: `logical-${evidenceKind}`,
+        runId: "run-1",
+        estimatedCostMicros: 25,
+        provider: {
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: `lookup-${evidenceKind}`,
+        },
+        policy: { mode: "latest" },
+      });
+      const before = (await ledger.status()).eventCount;
+
+      const result = await invoke([
+        "reconcile",
+        "--ledger",
+        directory,
+        "--attempt-id",
+        attempt.attemptId,
+        "--outcome",
+        "not_sent",
+        "--actor",
+        "operator:alice",
+        "--rationale",
+        "Manual review",
+        "--evidence-kind",
+        evidenceKind,
+        "--evidence-reference",
+        "manual-evidence",
+        "--evidence-digest",
+        "b".repeat(64),
+        "--cost-micros",
+        cost,
+      ]);
+
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.stderr)).toMatchObject({ code: "CLI_USAGE" });
+      expect((await ledger.status()).eventCount).toBe(before);
+    },
+  );
 
   it("makes an identical manual reconciliation retry idempotent", async () => {
     const { directory, ledger } = await fixture();

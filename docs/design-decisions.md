@@ -8,13 +8,13 @@ The log is both the durable source of truth and the audit history. Rebuilding st
 
 `head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. Before writing a batch, `append.json` durably records its prior checkpoint and exact hashed events. Recovery accepts only a byte prefix of that intended batch and replays the whole batch, so a crash after one newline cannot commit half of an authorization-plus-reservation transaction. The intent is transient write-ahead metadata, not a second financial projection.
 
-For an unrelated partial tail, recovery writes `recovery.json` with the checkpoint anchor and exact recovery event before truncating and appending. A crash between any writes resumes the same intent; read-only operations never repair it. A shorter, divergent, or unframed suffix fails closed.
+For an unrelated partial tail, recovery writes `recovery.json` with the checkpoint anchor and exact recovery event before truncating and appending. A crash between any writes resumes the same intent only when the suffix is still the quarantined byte sequence or an interrupted byte prefix of that recovery event. Changed, shorter, divergent, or unframed data fails closed; read-only operations never repair it.
 
 This detects final-line deletion, which a bare hash chain cannot detect. It does not stop an attacker who can rewrite both files and recompute hashes; external signed anchoring is the stronger deployment option.
 
 ## Local lock and its boundary
 
-Node 22 has no portable built-in advisory file-lock API suitable for this constraint set, and runtime dependencies are limited to Zod. The implementation therefore writes a unique synced owner-metadata staging file and publishes it as the canonical lock with an exclusive hard link. Unlike rename, link creation fails when any canonical path already exists, including an empty path on POSIX. Stale reclamation requires age plus demonstrably absent local PID and uses a token-specific reaper marker. Ambiguous metadata fails closed. Transient Windows sharing violations receive bounded, ownership-revalidated retries.
+Node 22 has no portable built-in advisory file-lock API suitable for this constraint set, and runtime dependencies are limited to Zod. The implementation therefore writes a unique synced owner-metadata staging file and publishes it as the canonical lock with an exclusive hard link. Unlike rename, link creation fails when any canonical path already exists, including an empty path on POSIX. Stale reclamation requires age plus demonstrably absent local PID. Reapers serialize through a token-specific owner-metadata marker before revalidating and atomically renaming the canonical file to a unique tombstone. An abandoned reaper marker is itself reclaimable only after its PID is absent; a deterministic, exclusively created claim directory prevents two cleaners from stealing a replacement marker, and an empty claim left by a crash before the move is safely removable. Ambiguous metadata fails closed. Transient Windows sharing violations receive bounded retries.
 
 This is deliberately single-host. A database transaction/advisory lock is the appropriate replacement for containers with unrelated PID namespaces, network filesystems, or multiple machines.
 
@@ -22,7 +22,9 @@ This is deliberately single-host. A database transaction/advisory lock is the ap
 
 The ledger records `DISPATCHED` immediately before invoking the adapter. A crash between those operations may mark a request as possibly sent even when it was not. That false-positive uncertainty is safer than a false “not sent” claim. Reconciliation may later prove `not_sent`.
 
-Automatic provider lookup requires `INCONCLUSIVE`, never merely `DISPATCHED`. The dispatch event records its local owner PID, and a `process_handover` transition fails closed unless that PID is demonstrably absent. Provider adapters must treat a lookup `not_sent` result as an authoritative terminal verdict for that attempt key, not a transient absence observation.
+Automatic provider lookup requires `INCONCLUSIVE`, never merely `DISPATCHED`. The dispatch event records its local owner PID, and a `process_handover` transition fails closed unless that PID is demonstrably absent. An operator `not_sent` decision after dispatch requires that fenced handover as well; transport evidence observed while the dispatch owner remains live cannot release exposure because the adapter may still send later. Provider adapters must treat a lookup `not_sent` result as an authoritative terminal verdict for that attempt key, not a transient absence observation.
+
+Read-only inspection does not acquire or create a lock. It double-reads the checkpoint and intent generations around the log read, retries an active writer, and accepts only a stable snapshot. Atomic metadata replacement and inspection retry transient Windows sharing violations for a bounded interval. Physical log lines must equal the canonical UTF-8 JSON encoding of their validated event, rejecting duplicate keys and invalid byte sequences before hash acceptance.
 
 ## Money and totals
 

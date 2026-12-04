@@ -291,6 +291,18 @@ function applyEvent(
       const decision = event.payload.decision;
       if (decision.outcome === "not_sent") {
         ensureStatus(attempt, ["RESERVED", "DISPATCHED", "INCONCLUSIVE"], line);
+        if (
+          decision.decidedBy === "operator" &&
+          attempt.status !== "RESERVED" &&
+          (attempt.status !== "INCONCLUSIVE" ||
+            attempt.inconclusiveReason !== "process_handover")
+        ) {
+          throw transitionError(
+            "Operator not-sent resolution after dispatch lacks a fenced process handover",
+            line,
+            attempt.attemptId,
+          );
+        }
       } else {
         ensureStatus(attempt, ["DISPATCHED", "INCONCLUSIVE"], line);
       }

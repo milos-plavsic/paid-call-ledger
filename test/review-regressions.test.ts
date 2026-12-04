@@ -107,23 +107,15 @@ describe("independent-review financial regressions", () => {
       },
     });
     await ledger.markDispatched({ attemptId: second.attemptId });
-    const proof = await ledger.recordEvidence({
-      attemptId: first.attemptId,
-      kind: "transport_log",
-      provider: first.provider,
-      reference: "no-send-proof",
-      digest: "b".repeat(64),
-      recordedBy: "operator:alice",
-    });
     await ledger.resolve({
       attemptId: first.attemptId,
       decision: {
-        outcome: "not_sent",
+        outcome: "settled_assumed",
         decidedBy: "operator",
         actor: "operator:alice",
-        rationale: "Transport log proves first attempt was not sent",
-        evidenceIds: [proof],
-        costMicros: 0,
+        rationale: "Conservatively assume the first attempt was charged",
+        evidenceIds: [aggregate],
+        costMicros: 100,
       },
     });
 

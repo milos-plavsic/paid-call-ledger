@@ -6,6 +6,7 @@ import {
   readFile,
   rename,
   rm,
+  rmdir,
   stat,
   unlink,
 } from "node:fs/promises";
@@ -163,6 +164,7 @@ async function tryReap(
   directory: string,
   canonical: string,
   observed: LockOwner,
+  reaperOwner: LockOwner,
   now: () => number,
   staleMs: number,
   isProcessAlive: (pid: number) => boolean | undefined,
@@ -173,17 +175,61 @@ async function tryReap(
 
   const reaper = join(directory, `.ledger.lock.reap-${observed.token}`);
   try {
-    await mkdir(reaper);
+    await writeOwner(reaper, reaperOwner);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const abandoned = await readOwner(reaper);
+    if (
+      now() - abandoned.acquiredAtMs < staleMs ||
+      isProcessAlive(abandoned.pid) !== false
+    ) {
       return false;
     }
-    throw error;
+    const claimDirectory = join(
+      directory,
+      `.ledger.lock.reap-claim-${observed.token}-${abandoned.token}`,
+    );
+    try {
+      await mkdir(claimDirectory);
+    } catch (claimError) {
+      if ((claimError as NodeJS.ErrnoException).code === "EEXIST") {
+        try {
+          await rmdir(claimDirectory);
+        } catch (cleanupError) {
+          const cleanupCode = (cleanupError as NodeJS.ErrnoException).code;
+          if (
+            cleanupCode !== "ENOENT" &&
+            cleanupCode !== "ENOTEMPTY" &&
+            cleanupCode !== "EEXIST"
+          ) {
+            throw cleanupError;
+          }
+        }
+        return false;
+      }
+      throw claimError;
+    }
+    const claimed = join(claimDirectory, "owner");
+    try {
+      await rename(reaper, claimed);
+    } catch (claimError) {
+      if ((claimError as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw claimError;
+    }
+    const moved = await readOwner(claimed);
+    if (moved.token !== abandoned.token) {
+      throw new LedgerError(
+        "LOCK_CORRUPT",
+        "Reaper ownership changed during stale recovery",
+        { expectedToken: abandoned.token, actualToken: moved.token },
+      );
+    }
+    return false;
   }
 
   try {
-    const current = await readOwner(canonical);
-    if (current.token !== observed.token) return false;
+    const current = await readContendedOwner(canonical);
+    if (current === undefined || current.token !== observed.token) return false;
     if (
       now() - current.acquiredAtMs < staleMs ||
       isProcessAlive(current.pid) !== false
@@ -212,7 +258,9 @@ async function tryReap(
     await syncDirectory(directory);
     return true;
   } finally {
-    await rm(reaper, { recursive: true, force: true });
+    await unlink(reaper).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
   }
 }
 
@@ -322,6 +370,7 @@ export async function acquireFileLock(
           directory,
           canonical,
           observed,
+          owner,
           now,
           staleMs,
           isProcessAlive,

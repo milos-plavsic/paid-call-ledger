@@ -146,30 +146,28 @@ describe("requested acceptance guarantees", () => {
         digest: createHash("sha256").update("no-send").digest("hex"),
         recordedBy: "operator:alice",
       });
-      await ledger.resolve({
+      const retry = await ledger.authorizeAndReserveRetry({
         attemptId: result.attemptId,
-        decision: {
-          outcome: "not_sent",
-          decidedBy: "operator",
-          actor: "operator:alice",
-          rationale: "Transport log proves the request never left",
-          evidenceIds: [evidenceId],
-          costMicros: 0,
-        },
-      });
-      await expect(
-        ledger.reserve({
-          logicalKey: "logical-lost",
+        actor: "operator:alice",
+        rationale:
+          "Explicitly accept a possible double charge while the worker remains live",
+        evidenceIds: [evidenceId],
+        acceptPossibleDoubleCharge: true,
+        reservation: {
           runId: "run-1",
           estimatedCostMicros: 1,
           provider: {
             providerId: "simulated",
             accountScope: "tenant-a",
-            lookupKey: "safe-retry",
+            lookupKey: "explicit-risky-retry",
           },
           policy: { mode: "latest" },
-        }),
-      ).resolves.toMatchObject({ attemptNumber: 2 });
+        },
+      });
+      expect(retry).toMatchObject({ attemptNumber: 2 });
+      expect(
+        (await ledger.status()).attempts.get(result.attemptId)?.status,
+      ).toBe("INCONCLUSIVE");
     },
   );
 

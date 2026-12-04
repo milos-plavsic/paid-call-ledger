@@ -187,6 +187,17 @@ describe("PaidCallLedger caps and policy", () => {
     ).resolves.toMatchObject({ policyRevision: 2 });
   });
 
+  it("rejects a policy whose reservation deadline cannot be represented", async () => {
+    await expect(
+      ledger.configurePolicy({
+        runCapMicros: 200,
+        dayCapMicros: 300,
+        reservationTtlMs: Number.MAX_SAFE_INTEGER,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect((await ledger.status()).policy?.revision).toBe(1);
+  });
+
   it("uses UTC reservation day for the day cap", async () => {
     await ledger.reserve({
       logicalKey: "logical-1",

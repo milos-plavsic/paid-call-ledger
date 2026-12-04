@@ -209,7 +209,17 @@ describe("evidence-backed reconciliation", () => {
   });
 
   it("requires non-aggregate proof for an operator not_sent decision", async () => {
-    const attempt = await inconclusive("logical-not-sent");
+    const attempt = await ledger.reserve({
+      logicalKey: "logical-not-sent",
+      runId: "run-1",
+      estimatedCostMicros: 100,
+      provider: {
+        providerId: "simulated",
+        accountScope: "tenant-a",
+        lookupKey: "lookup-logical-not-sent",
+      },
+      policy: { mode: "latest" },
+    });
     await ledger.recordEvidence({
       evidenceId: "ev_aggregate",
       kind: "aggregate_usage",
@@ -257,6 +267,36 @@ describe("evidence-backed reconciliation", () => {
         policy: { mode: "latest" },
       }),
     ).resolves.toMatchObject({ attemptNumber: 2 });
+  });
+
+  it("refuses operator not_sent while the timed-out dispatch owner is live", async () => {
+    const attempt = await inconclusive("logical-live-dispatch");
+    await ledger.recordEvidence({
+      evidenceId: "ev_live_transport",
+      attemptId: attempt.attemptId,
+      kind: "transport_log",
+      provider: attempt.provider,
+      reference: "transport-log:no-socket-observed",
+      digest: digest("live transport"),
+      recordedBy: "operator:alice",
+    });
+
+    await expect(
+      ledger.resolve({
+        attemptId: attempt.attemptId,
+        decision: {
+          outcome: "not_sent",
+          decidedBy: "operator",
+          actor: "operator:alice",
+          rationale: "A live worker could still send after this observation",
+          evidenceIds: ["ev_live_transport"],
+          costMicros: 0,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    expect(
+      (await ledger.status()).attempts.get(attempt.attemptId),
+    ).toMatchObject({ status: "INCONCLUSIVE", effectiveCostMicros: 100n });
   });
 
   it("refuses evidence bound to a different provider account", async () => {

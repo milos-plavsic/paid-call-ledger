@@ -198,7 +198,7 @@ describe("acquireFileLock", () => {
     });
   });
 
-  it("fails closed when a token-specific reaper marker is abandoned", async () => {
+  it("recovers when a token-specific reaper marker is abandoned", async () => {
     const directory = await tempDirectory();
     const canonical = join(directory, ".ledger.lock");
     await writeFile(
@@ -209,18 +209,27 @@ describe("acquireFileLock", () => {
         acquiredAtMs: 1_000,
       }),
     );
-    await mkdir(join(directory, ".ledger.lock.reap-dead-owner"));
-
-    await expect(
-      acquireFileLock({
-        directory,
-        now: () => 10_000,
-        staleMs: 1_000,
-        timeoutMs: 20,
-        retryMinMs: 1,
-        retryMaxMs: 2,
-        isProcessAlive: () => false,
+    await writeFile(
+      join(directory, ".ledger.lock.reap-dead-owner"),
+      JSON.stringify({
+        pid: 424_243,
+        token: "dead-reaper",
+        acquiredAtMs: 1_000,
       }),
-    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_TIMEOUT" });
+    );
+    await mkdir(
+      join(directory, ".ledger.lock.reap-claim-dead-owner-dead-reaper"),
+    );
+
+    const recovered = await acquireFileLock({
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      timeoutMs: 100,
+      retryMinMs: 1,
+      retryMaxMs: 2,
+      isProcessAlive: () => false,
+    });
+    await recovered.release();
   });
 });
