@@ -381,11 +381,24 @@ export class PaidCallLedger {
       const activeIsDue =
         activeAttempt !== undefined &&
         isExpiryDue(activeAttempt, now.getTime());
+      const activeDueReleasesKey =
+        activeIsDue &&
+        ![...state.attempts.values()].some(
+          (candidate) =>
+            candidate.logicalKey === parsed.logicalKey &&
+            candidate.attemptId !== activeAttempt.attemptId &&
+            ((candidate.status === "RESERVED" &&
+              !isExpiryDue(candidate, now.getTime())) ||
+              candidate.status === "DISPATCHED" ||
+              candidate.status === "INCONCLUSIVE" ||
+              (candidate.status === "SETTLED" &&
+                candidate.decision?.outcome !== "not_sent")),
+        );
       if (
         key !== undefined &&
         key.reservationPermission !== "allowed_safe" &&
         key.reservationPermission !== "allowed_authorized" &&
-        !activeIsDue
+        !activeDueReleasesKey
       ) {
         throw new LedgerError(
           "IDEMPOTENCY_CONFLICT",
@@ -1045,6 +1058,8 @@ export class PaidCallLedger {
         );
       }
       const key = state.logicalKeys.get(attempt.logicalKey);
+      const now = this.#clock();
+      const expiryEvents = this.#expiryEvents(state, now);
       const attemptsForKey = [...state.attempts.values()].filter(
         (candidate) => candidate.logicalKey === attempt.logicalKey,
       );
@@ -1054,7 +1069,8 @@ export class PaidCallLedger {
       const laterBlocking = attemptsForKey.some(
         (candidate) =>
           candidate.attemptNumber > attempt.attemptNumber &&
-          (candidate.status === "RESERVED" ||
+          ((candidate.status === "RESERVED" &&
+            !isExpiryDue(candidate, now.getTime())) ||
             candidate.status === "DISPATCHED" ||
             candidate.status === "INCONCLUSIVE" ||
             (candidate.status === "SETTLED" &&
@@ -1094,8 +1110,6 @@ export class PaidCallLedger {
           },
         );
       }
-      const now = this.#clock();
-      const expiryEvents = this.#expiryEvents(state, now);
       const estimate = BigInt(parsed.reservation.estimatedCostMicros);
       const runExposure = effectiveExposure(
         state,
@@ -1153,9 +1167,10 @@ export class PaidCallLedger {
           runId: parsed.reservation.runId,
           estimatedCostMicros: parsed.reservation.estimatedCostMicros,
           reservedAt: now.toISOString(),
-          expiresAt: new Date(
-            now.getTime() + policy.reservationTtlMs,
-          ).toISOString(),
+          expiresAt: reservationDeadline(
+            now.getTime(),
+            policy.reservationTtlMs,
+          ),
           policyRevision: policy.revision,
           provider: parsed.reservation.provider,
         },

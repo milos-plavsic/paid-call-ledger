@@ -41,6 +41,10 @@ export interface FileLockOptions {
   readonly stagingCleanup?: (path: string) => Promise<void>;
   /** @internal Test hook for stale-lock rename faults. */
   readonly staleRename?: (source: string, target: string) => Promise<void>;
+  /** @internal Test hook for failures after reaper generation publication. */
+  readonly afterReaperPublish?: () => Promise<void>;
+  /** @internal Test hook for failures after canonical lock publication. */
+  readonly afterCanonicalPublish?: () => Promise<void>;
 }
 
 export interface FileLock {
@@ -179,7 +183,10 @@ async function publishReaperGeneration(
       if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
       throw error;
     }
-    await syncDirectory(directory);
+    // The immutable generation is already atomically visible. A directory
+    // sync error must not strand that live generation without a yield path;
+    // continuing is safe, and a crash may only lose this advisory generation.
+    await syncDirectory(directory).catch(() => undefined);
     return true;
   } finally {
     await unlink(staging).catch(() => undefined);
@@ -296,6 +303,7 @@ async function tryReap(
   staleMs: number,
   isProcessAlive: (pid: number) => boolean | undefined,
   staleRename: (source: string, target: string) => Promise<void>,
+  afterReaperPublish?: () => Promise<void>,
 ): Promise<boolean> {
   if (now() - observed.acquiredAtMs < staleMs) return false;
   const alive = isProcessAlive(observed.pid);
@@ -313,21 +321,24 @@ async function tryReap(
     return false;
   }
 
-  const current = await readContendedOwner(canonical);
-  if (current === undefined || current.token !== observed.token) return false;
-  if (
-    now() - current.acquiredAtMs < staleMs ||
-    isProcessAlive(current.pid) !== false
-  ) {
-    await relinquishReaperGeneration(directory, observed.token, reaperOwner);
-    return false;
-  }
-  const tombstone = join(
-    directory,
-    `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
-  );
+  let current: LockOwner | undefined;
+  let tombstone: string | undefined;
   let movedCanonical: boolean;
   try {
+    await afterReaperPublish?.();
+    current = await readContendedOwner(canonical);
+    if (current === undefined || current.token !== observed.token) return false;
+    if (
+      now() - current.acquiredAtMs < staleMs ||
+      isProcessAlive(current.pid) !== false
+    ) {
+      await relinquishReaperGeneration(directory, observed.token, reaperOwner);
+      return false;
+    }
+    tombstone = join(
+      directory,
+      `.ledger.lock.tombstone-${current.token}-${randomUUID()}`,
+    );
     movedCanonical = await moveStaleCanonical(
       canonical,
       tombstone,
@@ -339,6 +350,12 @@ async function tryReap(
     throw error;
   }
   if (!movedCanonical) return false;
+  if (current === undefined || tombstone === undefined) {
+    throw new LedgerError(
+      "LOCK_CORRUPT",
+      "Stale recovery moved a lock without retaining its owner identity",
+    );
+  }
   const moved = await readOwner(tombstone);
   if (moved.token !== current.token) {
     throw new LedgerError(
@@ -388,18 +405,29 @@ export async function acquireFileLock(
     for (;;) {
       try {
         await link(staging, canonical);
+        try {
+          await options.afterCanonicalPublish?.();
+          await syncDirectory(directory);
+          const published = await readOwner(canonical);
+          if (published.token !== token) {
+            throw new LedgerError(
+              "LOCK_CORRUPT",
+              "Published lock ownership could not be verified",
+              { expectedToken: token, actualToken: published.token },
+            );
+          }
+        } catch (publicationError) {
+          await unlink(canonical).catch((cleanupError: unknown) => {
+            if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+              throw cleanupError;
+            }
+          });
+          await syncDirectory(directory);
+          throw publicationError;
+        }
         await (options.stagingCleanup ?? unlink)(staging).catch(
           () => undefined,
         );
-        await syncDirectory(directory);
-        const published = await readOwner(canonical);
-        if (published.token !== token) {
-          throw new LedgerError(
-            "LOCK_CORRUPT",
-            "Published lock ownership could not be verified",
-            { expectedToken: token, actualToken: published.token },
-          );
-        }
 
         let released = false;
         return {
@@ -463,6 +491,7 @@ export async function acquireFileLock(
           staleMs,
           isProcessAlive,
           options.staleRename ?? rename,
+          options.afterReaperPublish,
         )
       ) {
         continue;

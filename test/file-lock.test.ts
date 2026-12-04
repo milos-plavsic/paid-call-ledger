@@ -295,4 +295,50 @@ describe("acquireFileLock", () => {
     const recovered = await acquireFileLock(options);
     await recovered.release();
   });
+
+  it("relinquishes when owner revalidation fails after claiming a reaper generation", async () => {
+    const directory = await tempDirectory();
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: 1_000,
+      }),
+    );
+    const options = {
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      isProcessAlive: (pid: number) => pid !== 424_242,
+    };
+    await expect(
+      acquireFileLock({
+        ...options,
+        afterReaperPublish: async () => {
+          const error = new Error("owner read busy") as NodeJS.ErrnoException;
+          error.code = "EBUSY";
+          throw error;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EBUSY" });
+    const recovered = await acquireFileLock(options);
+    await recovered.release();
+  });
+
+  it("retires its canonical owner when post-publication verification fails", async () => {
+    const directory = await tempDirectory();
+    await expect(
+      acquireFileLock({
+        directory,
+        afterCanonicalPublish: async () => {
+          const error = new Error("owner read busy") as NodeJS.ErrnoException;
+          error.code = "EBUSY";
+          throw error;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EBUSY" });
+    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    await recovered.release();
+  });
 });

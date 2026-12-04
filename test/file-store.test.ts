@@ -296,6 +296,39 @@ describe("FileLedgerStore durability", () => {
     });
   });
 
+  it("rejects bytes beyond a committed append intent target", async () => {
+    const directory = await tempDirectory();
+    let crash = true;
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (crash && stage === "after_checkpoint_rename") {
+          crash = false;
+          throw new Error("crash after committed checkpoint");
+        }
+      },
+    });
+    await expect(appendEvents(crashing, [initialization()])).rejects.toThrow(
+      "crash after committed checkpoint",
+    );
+    const logPath = join(directory, "ledger.jsonl");
+    await appendFile(logPath, '{"unrelated":', "utf8");
+    const before = await readFile(logPath);
+    const recovered = new FileLedgerStore({ directory });
+
+    await expect(recovered.read()).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 2 },
+    });
+    await expect(
+      recovered.transact(async () => undefined),
+    ).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 2 },
+    });
+    expect(await readFile(logPath)).toEqual(before);
+  });
+
   it("reports a partial suffix without repairing it during verify", async () => {
     const directory = await tempDirectory();
     const store = new FileLedgerStore({ directory });
@@ -526,6 +559,29 @@ describe("FileLedgerStore verification", () => {
       code: "INTEGRITY_ERROR",
       context: { line: 4 },
     });
+  });
+
+  it("reports an unframed complete event before a later partial fragment", async () => {
+    const { directory, store } = await seeded();
+    const state = await store.read();
+    const unframed = hashEvent(policy(4, 3), state.headHash);
+    const logPath = join(directory, "ledger.jsonl");
+    await appendFile(
+      logPath,
+      `${JSON.stringify(unframed)}\n{"partial":`,
+      "utf8",
+    );
+    const before = await readFile(logPath);
+
+    await expect(store.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 4,
+    });
+    await expect(store.transact(async () => undefined)).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+      context: { line: 4 },
+    });
+    expect(await readFile(logPath)).toEqual(before);
   });
 
   it("rejects duplicate JSON properties even when the parsed event hash matches", async () => {

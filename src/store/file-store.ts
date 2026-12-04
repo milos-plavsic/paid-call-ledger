@@ -513,6 +513,16 @@ export class FileLedgerStore implements LedgerStore {
       checkpoint.sequence === intendedCheckpoint.sequence &&
       checkpoint.headHash === intendedCheckpoint.headHash
     ) {
+      if (
+        parsed.events.length !== intendedCheckpoint.sequence ||
+        parsed.partial.length > 0
+      ) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "The committed append has bytes beyond its durable intent target",
+          { line: intendedCheckpoint.sequence + 1 },
+        );
+      }
       await this.#clearAppendIntent();
       return;
     }
@@ -835,15 +845,15 @@ export class FileLedgerStore implements LedgerStore {
     const buffer = await readFile(this.#logPath);
     const parsed = parseCompleteLines(buffer, checkpoint.sequence);
     this.#validateCheckpoint(parsed, checkpoint);
-    if (parsed.partial.length > 0) {
-      return this.#recoverPartial(buffer, parsed, checkpoint);
-    }
     if (parsed.state.eventCount > checkpoint.sequence) {
       throw new LedgerError(
         "INTEGRITY_ERROR",
         "The log has an unframed suffix beyond the trusted checkpoint",
         { line: checkpoint.sequence + 1 },
       );
+    }
+    if (parsed.partial.length > 0) {
+      return this.#recoverPartial(buffer, parsed, checkpoint);
     }
     return { events: parsed.events, state: parsed.state };
   }
@@ -1005,6 +1015,16 @@ export class FileLedgerStore implements LedgerStore {
         checkpoint.sequence === target.sequence &&
         checkpoint.headHash === target.headHash
       ) {
+        if (
+          parsed.events.length !== target.sequence ||
+          parsed.partial.length > 0
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The committed append has bytes beyond its durable intent target",
+            { line: target.sequence + 1 },
+          );
+        }
         return replayEvents(parsed.events.slice(0, checkpoint.sequence));
       }
       if (
@@ -1096,19 +1116,19 @@ export class FileLedgerStore implements LedgerStore {
       const checkpoint = this.#parseCheckpoint(snapshot.checkpoint);
       const parsed = parseCompleteLines(buffer, checkpoint.sequence);
       this.#validateCheckpoint(parsed, checkpoint);
-      if (parsed.partial.length > 0) {
-        return {
-          ok: false,
-          line: parsed.events.length + 1,
-          message: `Line ${parsed.events.length + 1} is not newline-terminated`,
-        };
-      }
       if (parsed.state.eventCount > checkpoint.sequence) {
         return {
           ok: false,
           line: checkpoint.sequence + 1,
           message:
             "The log has an unframed suffix beyond the trusted checkpoint",
+        };
+      }
+      if (parsed.partial.length > 0) {
+        return {
+          ok: false,
+          line: parsed.events.length + 1,
+          message: `Line ${parsed.events.length + 1} is not newline-terminated`,
         };
       }
       return {

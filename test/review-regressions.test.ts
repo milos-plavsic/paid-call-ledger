@@ -168,7 +168,6 @@ describe("independent-review financial regressions", () => {
       },
     });
     now = new Date("2026-12-04T00:00:10.001Z");
-    await ledger.expire();
 
     await expect(
       ledger.reserve({
