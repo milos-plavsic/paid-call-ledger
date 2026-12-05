@@ -333,6 +333,56 @@ describe("FileLedgerStore durability", () => {
     expect(await readFile(logPath)).toEqual(before);
   });
 
+  it("names a later divergent line within an intended append batch", async () => {
+    const directory = await tempDirectory();
+    const seed = new FileLedgerStore({ directory });
+    await appendEvents(seed, [initialization()]);
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_append_intent") throw new Error("crash");
+      },
+    });
+    await expect(
+      appendEvents(crashing, [policy(2, 1), policy(3, 2)]),
+    ).rejects.toThrow("crash");
+    const intent = JSON.parse(
+      await readFile(join(directory, "append.json"), "utf8"),
+    ) as { events: unknown[] };
+    await appendFile(
+      join(directory, "ledger.jsonl"),
+      `${JSON.stringify(intent.events[0])}\n{"divergent":`,
+      "utf8",
+    );
+
+    await expect(crashing.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 3,
+    });
+  });
+
+  it("names bytes after a committed recovery event as the next line", async () => {
+    const directory = await tempDirectory();
+    const seed = new FileLedgerStore({ directory });
+    await appendEvents(seed, [initialization()]);
+    await appendFile(join(directory, "ledger.jsonl"), '{"partial":', "utf8");
+    const crashing = new FileLedgerStore({
+      directory,
+      faultInjector: (stage) => {
+        if (stage === "after_checkpoint_rename") throw new Error("crash");
+      },
+    });
+    await expect(crashing.transact(async () => undefined)).rejects.toThrow(
+      "crash",
+    );
+    await appendFile(join(directory, "ledger.jsonl"), '{"extra":', "utf8");
+
+    await expect(crashing.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 3,
+    });
+  });
+
   it("does not treat missing data files as empty while an append intent survives", async () => {
     const directory = await tempDirectory();
     const crashing = new FileLedgerStore({

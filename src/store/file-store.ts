@@ -156,6 +156,23 @@ function sameBuffer(
   return left.equals(right);
 }
 
+function firstDivergentSuffixLine(
+  present: Buffer,
+  expected: Buffer,
+  checkpointSequence: number,
+): number {
+  const comparedLength = Math.min(present.length, expected.length);
+  let offset = 0;
+  while (offset < comparedLength && present[offset] === expected[offset]) {
+    offset += 1;
+  }
+  let completedLines = 0;
+  for (let index = 0; index < offset; index += 1) {
+    if (present[index] === 0x0a) completedLines += 1;
+  }
+  return checkpointSequence + completedLines + 1;
+}
+
 async function syncDirectory(path: string): Promise<void> {
   let handle;
   try {
@@ -550,7 +567,13 @@ export class FileLedgerStore implements LedgerStore {
       throw new LedgerError(
         "INTEGRITY_ERROR",
         "The log suffix does not match its durable append intent",
-        { line: checkpoint.sequence + 1 },
+        {
+          line: firstDivergentSuffixLine(
+            presentSuffix,
+            expectedSuffix,
+            checkpoint.sequence,
+          ),
+        },
       );
     }
 
@@ -623,15 +646,21 @@ export class FileLedgerStore implements LedgerStore {
 
     if (checkpoint.sequence === intent.recovery.sequence) {
       const committed = parsed.events[checkpoint.sequence - 1];
+      if (committed?.hash !== intent.recovery.hash) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "The recovery checkpoint does not match its durable intent",
+          { line: checkpoint.sequence },
+        );
+      }
       if (
-        committed?.hash !== intent.recovery.hash ||
         parsed.partial.length > 0 ||
         parsed.events.length !== checkpoint.sequence
       ) {
         throw new LedgerError(
           "INTEGRITY_ERROR",
-          "The recovery checkpoint does not match its durable intent",
-          { line: checkpoint.sequence },
+          "The committed recovery has bytes beyond its durable intent target",
+          { line: checkpoint.sequence + 1 },
         );
       }
       await this.#clearRecoveryIntent();
@@ -1066,7 +1095,13 @@ export class FileLedgerStore implements LedgerStore {
         throw new LedgerError(
           "INTEGRITY_ERROR",
           "The log suffix does not match its durable append intent",
-          { line: checkpoint.sequence + 1 },
+          {
+            line: firstDivergentSuffixLine(
+              presentSuffix,
+              expectedSuffix,
+              checkpoint.sequence,
+            ),
+          },
         );
       }
       return baseState;
@@ -1144,17 +1179,24 @@ export class FileLedgerStore implements LedgerStore {
             { line: Math.max(1, intent.checkpoint.sequence) },
           );
         }
+        replayEvents([...prefix, intent.recovery]);
         if (checkpoint.sequence === intent.recovery.sequence) {
           const committed = parsed.events[checkpoint.sequence - 1];
+          if (committed?.hash !== intent.recovery.hash) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The recovery checkpoint does not match its durable intent",
+              { line: checkpoint.sequence },
+            );
+          }
           if (
-            committed?.hash !== intent.recovery.hash ||
             parsed.events.length !== checkpoint.sequence ||
             parsed.partial.length > 0
           ) {
             throw new LedgerError(
               "INTEGRITY_ERROR",
-              "The recovery checkpoint does not match its durable intent",
-              { line: checkpoint.sequence },
+              "The committed recovery has bytes beyond its durable intent target",
+              { line: checkpoint.sequence + 1 },
             );
           }
         } else {
@@ -1253,7 +1295,13 @@ export class FileLedgerStore implements LedgerStore {
             throw new LedgerError(
               "INTEGRITY_ERROR",
               "The log suffix does not match its durable append intent",
-              { line: checkpoint.sequence + 1 },
+              {
+                line: firstDivergentSuffixLine(
+                  presentSuffix,
+                  expectedSuffix,
+                  checkpoint.sequence,
+                ),
+              },
             );
           }
         }
