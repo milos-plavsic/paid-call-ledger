@@ -524,6 +524,75 @@ describe("evidence-backed reconciliation", () => {
     expect((await ledger.status()).eventCount).toBe(eventCount);
   });
 
+  it("derives distinct lookup evidence IDs for lone-surrogate attempt IDs", async () => {
+    const directory = join(
+      tmpdir(),
+      `paid-call-ledger-reconcile-unicode-${process.pid}-${crypto.randomUUID()}`,
+    );
+    await mkdir(directory, { recursive: true });
+    cleanup.push(directory);
+    const attemptIds = ["\ud800", "\ud801"];
+    let sequence = 0;
+    const unicodeLedger = new PaidCallLedger({
+      store: new FileLedgerStore({ directory }),
+      idFactory: (prefix) =>
+        prefix === "att"
+          ? (attemptIds.shift() ?? `att_${++sequence}`)
+          : `${prefix}_${++sequence}_${crypto.randomUUID()}`,
+    });
+    await unicodeLedger.initialize({ ledgerId: "ledger_1", currency: "USD" });
+    await unicodeLedger.configurePolicy({
+      runCapMicros: 1_000,
+      dayCapMicros: 1_000,
+      reservationTtlMs: 60_000,
+    });
+    const attempts = [];
+    for (const logicalKey of ["unicode-a", "unicode-b"]) {
+      const attempt = await unicodeLedger.reserve({
+        logicalKey,
+        runId: "run-1",
+        estimatedCostMicros: 100,
+        provider: {
+          providerId: "simulated",
+          accountScope: "tenant-a",
+          lookupKey: `lookup-${logicalKey}`,
+        },
+        policy: { mode: "latest" },
+      });
+      await unicodeLedger.markDispatched({ attemptId: attempt.attemptId });
+      await unicodeLedger.markInconclusive({
+        attemptId: attempt.attemptId,
+        reason: "timeout",
+      });
+      attempts.push(attempt);
+    }
+    const adapter = new LookupSimulatedProvider({
+      scenario: { kind: "lost_response" },
+    });
+    for (const attempt of attempts) {
+      adapter.setLookupResult(attempt.provider.lookupKey, {
+        kind: "measured",
+        costMicros: 65,
+        reference: "shared-billing-reference",
+      });
+      await expect(
+        unicodeLedger.reconcileWith({
+          attemptId: attempt.attemptId,
+          adapter,
+        }),
+      ).resolves.toMatchObject({
+        status: "resolved",
+        outcome: "settled_measured",
+      });
+    }
+
+    const state = await unicodeLedger.status();
+    expect(
+      [...state.attempts.values()].map((attempt) => attempt.status),
+    ).toEqual(["SETTLED", "SETTLED"]);
+    expect(state.evidence.size).toBe(2);
+  });
+
   it("makes concurrent identical lookup reconciliation idempotent", async () => {
     const attempt = await inconclusive("logical-concurrent-lookup");
     let lookupCalls = 0;

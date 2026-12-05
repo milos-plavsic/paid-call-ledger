@@ -885,7 +885,7 @@ export class PaidCallLedger {
       .update(JSON.stringify(result), "utf8")
       .digest("hex");
     const evidenceId = `ev_lookup_${createHash("sha256")
-      .update(`${attempt.attemptId}:${digest}`, "utf8")
+      .update(JSON.stringify([attempt.attemptId, digest]), "utf8")
       .digest("hex")
       .slice(0, 48)}`;
     const reconcilerActor = internalActor(

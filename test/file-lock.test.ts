@@ -551,7 +551,6 @@ describe("acquireFileLock", () => {
         timeoutMs: 100,
         afterCanonicalPublish: async () => {
           faultUntil = performance.now() + 1_100;
-          await new Promise((resolve) => setTimeout(resolve, 150));
         },
         ownerReadFault: () => {
           if (performance.now() >= faultUntil) return;

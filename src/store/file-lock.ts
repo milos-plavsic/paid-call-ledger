@@ -622,11 +622,27 @@ export async function acquireFileLock(
             );
           }
           await syncDirectory(directory);
-          const published = await readOwnerWithRetry(
-            canonical,
-            options.ownerReadFault,
-            acquisitionDeadline,
-          );
+          let published: LockOwner;
+          try {
+            published = await readOwnerWithRetry(
+              canonical,
+              options.ownerReadFault,
+              acquisitionDeadline,
+            );
+          } catch (error) {
+            if (
+              performance.now() >= acquisitionDeadline &&
+              isRetryableSharingViolation(error)
+            ) {
+              throw new LedgerError(
+                "LOCK_TIMEOUT",
+                "Timed out while verifying the published ledger lock",
+                { directory },
+                { cause: error },
+              );
+            }
+            throw error;
+          }
           if (published.token !== token) {
             throw new LedgerError(
               "LOCK_CORRUPT",
