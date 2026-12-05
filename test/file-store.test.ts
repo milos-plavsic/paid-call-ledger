@@ -316,6 +316,10 @@ describe("FileLedgerStore durability", () => {
     const before = await readFile(logPath);
     const recovered = new FileLedgerStore({ directory });
 
+    await expect(recovered.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 2,
+    });
     await expect(recovered.read()).rejects.toMatchObject({
       code: "INTEGRITY_ERROR",
       context: { line: 2 },
@@ -504,6 +508,10 @@ describe("FileLedgerStore durability", () => {
     const before = await readFile(logPath);
 
     const recovered = new FileLedgerStore({ directory });
+    await expect(recovered.verify()).resolves.toMatchObject({
+      ok: false,
+      line: 2,
+    });
     await expect(
       recovered.transact(async () => undefined),
     ).rejects.toMatchObject({ code: "INTEGRITY_ERROR" });

@@ -388,4 +388,34 @@ describe("acquireFileLock", () => {
     const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
     await recovered.release();
   });
+
+  it("shares one in-flight release across concurrent callers", async () => {
+    const directory = await tempDirectory();
+    const lock = await acquireFileLock({ directory });
+
+    const first = lock.release();
+    const second = lock.release();
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+
+    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    await recovered.release();
+  });
+
+  it("surfaces publication denial when no canonical contender exists", async () => {
+    const directory = await tempDirectory();
+    await expect(
+      acquireFileLock({
+        directory,
+        publishLink: async () => {
+          const error = new Error(
+            "publication denied",
+          ) as NodeJS.ErrnoException;
+          error.code = "EPERM";
+          throw error;
+        },
+        timeoutMs: 10,
+      }),
+    ).rejects.toMatchObject({ code: "EPERM" });
+  });
 });

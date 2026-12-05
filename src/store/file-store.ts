@@ -566,10 +566,10 @@ export class FileLedgerStore implements LedgerStore {
     await this.#clearAppendIntent();
   }
 
-  async #readRecoveryIntent(): Promise<RecoveryIntent> {
-    let raw: unknown;
+  #parseRecoveryIntent(raw: Buffer): RecoveryIntent {
+    let json: unknown;
     try {
-      raw = JSON.parse(await readFile(this.#recoveryPath, "utf8"));
+      json = JSON.parse(utf8Decoder.decode(raw));
     } catch (error) {
       throw new LedgerError(
         "INTEGRITY_ERROR",
@@ -578,7 +578,7 @@ export class FileLedgerStore implements LedgerStore {
         { cause: error },
       );
     }
-    const parsed = recoveryIntentSchema.safeParse(raw);
+    const parsed = recoveryIntentSchema.safeParse(json);
     if (!parsed.success) {
       throw new LedgerError(
         "INTEGRITY_ERROR",
@@ -587,6 +587,10 @@ export class FileLedgerStore implements LedgerStore {
       );
     }
     return parsed.data;
+  }
+
+  async #readRecoveryIntent(): Promise<RecoveryIntent> {
+    return this.#parseRecoveryIntent(await readFile(this.#recoveryPath));
   }
 
   async #clearRecoveryIntent(): Promise<void> {
@@ -1126,6 +1130,67 @@ export class FileLedgerStore implements LedgerStore {
       const parsed = parseCompleteLines(buffer, checkpoint.sequence);
       this.#validateCheckpoint(parsed, checkpoint);
       if (snapshot.recoveryIntent !== undefined) {
+        const intent = this.#parseRecoveryIntent(snapshot.recoveryIntent);
+        const prefix = parsed.events.slice(0, intent.checkpoint.sequence);
+        const prefixState = replayEvents(prefix);
+        if (
+          prefixState.eventCount !== intent.checkpoint.sequence ||
+          prefixState.headHash !== intent.checkpoint.headHash ||
+          intent.recovery.type !== "storage_recovered"
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The recovery intent is not anchored to the trusted log prefix",
+            { line: Math.max(1, intent.checkpoint.sequence) },
+          );
+        }
+        if (checkpoint.sequence === intent.recovery.sequence) {
+          const committed = parsed.events[checkpoint.sequence - 1];
+          if (
+            committed?.hash !== intent.recovery.hash ||
+            parsed.events.length !== checkpoint.sequence ||
+            parsed.partial.length > 0
+          ) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The recovery checkpoint does not match its durable intent",
+              { line: checkpoint.sequence },
+            );
+          }
+        } else {
+          if (
+            checkpoint.sequence !== intent.checkpoint.sequence ||
+            checkpoint.headHash !== intent.checkpoint.headHash ||
+            parsed.checkpointByteLength < 0
+          ) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The recovery intent does not match the trusted checkpoint",
+              { line: Math.max(1, checkpoint.sequence) },
+            );
+          }
+          const presentSuffix = buffer.subarray(parsed.checkpointByteLength);
+          const discardedMatches =
+            presentSuffix.length === intent.recovery.payload.discardedBytes &&
+            createHash("sha256").update(presentSuffix).digest("hex") ===
+              intent.recovery.payload.discardedDigest;
+          const expectedRecovery = Buffer.from(
+            `${JSON.stringify(intent.recovery)}\n`,
+            "utf8",
+          );
+          const recoveryPrefixMatches =
+            presentSuffix.length <= expectedRecovery.length &&
+            expectedRecovery
+              .subarray(0, presentSuffix.length)
+              .equals(presentSuffix);
+          if (!discardedMatches && !recoveryPrefixMatches) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The log suffix changed after its durable recovery intent was written",
+              { line: checkpoint.sequence + 1 },
+            );
+          }
+        }
         return {
           ok: false,
           line: 1,
@@ -1133,6 +1198,65 @@ export class FileLedgerStore implements LedgerStore {
         };
       }
       if (snapshot.appendIntent !== undefined) {
+        const intent = this.#parseAppendIntent(snapshot.appendIntent);
+        const baseEvents = parsed.events.slice(0, intent.checkpoint.sequence);
+        const baseState = replayEvents(baseEvents);
+        if (
+          baseState.eventCount !== intent.checkpoint.sequence ||
+          baseState.headHash !== intent.checkpoint.headHash
+        ) {
+          throw new LedgerError(
+            "INTEGRITY_ERROR",
+            "The append intent is not anchored to the trusted log prefix",
+            { line: Math.max(1, intent.checkpoint.sequence) },
+          );
+        }
+        const intendedState = replayEvents([...baseEvents, ...intent.events]);
+        const target = checkpointFor(intendedState);
+        if (
+          checkpoint.sequence === target.sequence &&
+          checkpoint.headHash === target.headHash
+        ) {
+          if (
+            parsed.events.length !== target.sequence ||
+            parsed.partial.length > 0
+          ) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The committed append has bytes beyond its durable intent target",
+              { line: target.sequence + 1 },
+            );
+          }
+        } else {
+          if (
+            checkpoint.sequence !== intent.checkpoint.sequence ||
+            checkpoint.headHash !== intent.checkpoint.headHash ||
+            parsed.checkpointByteLength < 0
+          ) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The append intent does not match the trusted checkpoint",
+              { line: Math.max(1, checkpoint.sequence) },
+            );
+          }
+          const presentSuffix = buffer.subarray(parsed.checkpointByteLength);
+          const expectedSuffix = Buffer.from(
+            intent.events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+            "utf8",
+          );
+          if (
+            presentSuffix.length > expectedSuffix.length ||
+            !expectedSuffix
+              .subarray(0, presentSuffix.length)
+              .equals(presentSuffix)
+          ) {
+            throw new LedgerError(
+              "INTEGRITY_ERROR",
+              "The log suffix does not match its durable append intent",
+              { line: checkpoint.sequence + 1 },
+            );
+          }
+        }
         return {
           ok: false,
           line: 1,

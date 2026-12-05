@@ -47,6 +47,8 @@ export interface FileLockOptions {
   readonly afterCanonicalPublish?: () => Promise<void>;
   /** @internal Test hook for transient owner-read faults. */
   readonly ownerReadFault?: () => void | Promise<void>;
+  /** @internal Test hook for canonical hard-link publication faults. */
+  readonly publishLink?: (source: string, target: string) => Promise<void>;
 }
 
 export interface FileLock {
@@ -511,7 +513,7 @@ export async function acquireFileLock(
   try {
     for (;;) {
       try {
-        await link(staging, canonical);
+        await (options.publishLink ?? link)(staging, canonical);
         try {
           await options.afterCanonicalPublish?.();
           await syncDirectory(directory);
@@ -544,22 +546,23 @@ export async function acquireFileLock(
           () => undefined,
         );
 
-        let released = false;
+        let releasePromise: Promise<void> | undefined;
         return {
           token,
-          async release(): Promise<void> {
-            if (released) return;
-            const tombstone = await moveOwnedCanonical(
-              directory,
-              canonical,
-              token,
-              "release",
-              options.ownerReadFault,
-            );
-            if (tombstone !== undefined) await unlink(tombstone);
-            await rm(staging, { force: true }).catch(() => undefined);
-            await syncDirectory(directory);
-            released = true;
+          release(): Promise<void> {
+            releasePromise ??= (async () => {
+              const tombstone = await moveOwnedCanonical(
+                directory,
+                canonical,
+                token,
+                "release",
+                options.ownerReadFault,
+              );
+              if (tombstone !== undefined) await unlink(tombstone);
+              await rm(staging, { force: true }).catch(() => undefined);
+              await syncDirectory(directory);
+            })();
+            return releasePromise;
           },
         };
       } catch (error) {
@@ -568,13 +571,24 @@ export async function acquireFileLock(
         const contended =
           code === "EEXIST" ||
           code === "ENOTEMPTY" ||
-          code === "EPERM" ||
           (await pathExists(canonical));
         if (!contended) throw error;
       }
 
       const observed = await readContendedOwner(canonical);
-      if (observed === undefined) continue;
+      if (observed === undefined) {
+        if (performance.now() - startedAt >= timeoutMs) {
+          throw new LedgerError(
+            "LOCK_TIMEOUT",
+            "Timed out while the contended ledger lock disappeared",
+            { directory },
+          );
+        }
+        await (options.contentionWait ?? delay)(
+          randomDelay(retryMinMs, retryMaxMs),
+        );
+        continue;
+      }
       if (
         await tryReap(
           directory,
