@@ -1,5 +1,6 @@
 import {
   mkdir,
+  readdir,
   readFile,
   rename,
   rm,
@@ -333,6 +334,39 @@ describe("acquireFileLock", () => {
     await recovered.release();
   });
 
+  it("never re-enters a relinquished reaper generation on an outer retry", async () => {
+    const directory = await tempDirectory();
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: 1_000,
+      }),
+    );
+    let livenessChecks = 0;
+    const lock = await acquireFileLock({
+      directory,
+      now: () => 10_000,
+      staleMs: 1_000,
+      retryMinMs: 0,
+      retryMaxMs: 0,
+      isProcessAlive: (pid) => {
+        if (pid !== 424_242) return true;
+        livenessChecks += 1;
+        return livenessChecks === 2 ? true : false;
+      },
+    });
+
+    const internalFiles = await readdir(directory);
+    expect(
+      internalFiles.some((name) =>
+        name.startsWith(".ledger.lock.reap-dead-owner-after-"),
+      ),
+    ).toBe(true);
+    await lock.release();
+  });
+
   it("retires its canonical owner when post-publication verification fails", async () => {
     const directory = await tempDirectory();
     await expect(
@@ -417,5 +451,24 @@ describe("acquireFileLock", () => {
         timeoutMs: 10,
       }),
     ).rejects.toMatchObject({ code: "EPERM" });
+  });
+
+  it("does not begin another acquisition attempt after its timeout", async () => {
+    const directory = await tempDirectory();
+    const held = await acquireFileLock({ directory });
+    const contender = acquireFileLock({
+      directory,
+      timeoutMs: 10,
+      retryMinMs: 50,
+      retryMaxMs: 50,
+    });
+    const outcome = contender.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await held.release();
+
+    await expect(outcome).resolves.toMatchObject({ code: "LOCK_TIMEOUT" });
   });
 });

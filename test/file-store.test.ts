@@ -405,6 +405,15 @@ describe("FileLedgerStore durability", () => {
       ok: false,
       line: 1,
     });
+    await expect(store.transact(async () => undefined)).rejects.toMatchObject({
+      code: "INTEGRITY_ERROR",
+    });
+    await expect(stat(join(directory, "ledger.jsonl"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(stat(join(directory, "head.json"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("reports physical damage before an outstanding append intent", async () => {

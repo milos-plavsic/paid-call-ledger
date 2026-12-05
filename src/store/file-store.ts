@@ -342,12 +342,12 @@ export class FileLedgerStore implements LedgerStore {
         readOptional(this.#recoveryPath),
       ]);
       const log = await readOptional(this.#logPath);
+      const lock = await readOptional(this.#lockPath);
       const after = await Promise.all([
         readOptional(this.#checkpointPath),
         readOptional(this.#appendIntentPath),
         readOptional(this.#recoveryPath),
       ]);
-      const lock = await readOptional(this.#lockPath);
       const stable = before.every((value, index) =>
         sameBuffer(value, after[index]),
       );
@@ -871,6 +871,27 @@ export class FileLedgerStore implements LedgerStore {
   }
 
   async #loadForMutation(): Promise<LoadedLedger> {
+    const [
+      appendIntentExists,
+      recoveryIntentExists,
+      logExists,
+      checkpointExists,
+    ] = await Promise.all([
+      exists(this.#appendIntentPath),
+      exists(this.#recoveryPath),
+      exists(this.#logPath),
+      exists(this.#checkpointPath),
+    ]);
+    if (
+      (appendIntentExists || recoveryIntentExists) &&
+      (!logExists || !checkpointExists)
+    ) {
+      throw new LedgerError(
+        "INTEGRITY_ERROR",
+        "Ledger data files are missing while a durable intent survives",
+        { line: 1 },
+      );
+    }
     await this.#ensureGenesis();
     await this.#resumeAppend();
     await this.#resumeRecovery();

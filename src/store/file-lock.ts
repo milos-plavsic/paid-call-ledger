@@ -157,15 +157,26 @@ async function readContendedOwner(
     // persistent ownerless canonical directories remain corruption.
     await delay(1);
     if (!(await pathExists(canonical))) return undefined;
-    return readOwner(canonical);
+    try {
+      return await readOwner(canonical);
+    } catch (retryError) {
+      if (
+        retryError instanceof LedgerError &&
+        (retryError.cause as NodeJS.ErrnoException | undefined)?.code ===
+          "ENOENT"
+      ) {
+        return undefined;
+      }
+      throw retryError;
+    }
   }
 }
 
 async function readOwnerWithRetry(
   path: string,
   ownerReadFault?: () => void | Promise<void>,
+  deadline = performance.now() + 1_000,
 ): Promise<LockOwner> {
-  const deadline = performance.now() + 1_000;
   for (;;) {
     try {
       await ownerReadFault?.();
@@ -182,7 +193,9 @@ async function readOwnerWithRetry(
       ) {
         throw error;
       }
-      await delay(randomDelay(1, 5));
+      await delay(
+        Math.min(randomDelay(1, 5), Math.max(0, deadline - performance.now())),
+      );
     }
   }
 }
@@ -300,8 +313,9 @@ async function moveStaleCanonical(
   tombstone: string,
   expectedToken: string,
   staleRename: (source: string, target: string) => Promise<void>,
+  acquisitionDeadline: number,
 ): Promise<boolean> {
-  const deadline = performance.now() + 1_000;
+  const deadline = Math.min(performance.now() + 1_000, acquisitionDeadline);
   for (;;) {
     try {
       await staleRename(canonical, tombstone);
@@ -318,7 +332,9 @@ async function moveStaleCanonical(
       const current = await readContendedOwner(canonical);
       if (current === undefined || current.token !== expectedToken)
         return false;
-      await delay(randomDelay(1, 5));
+      await delay(
+        Math.min(randomDelay(1, 5), Math.max(0, deadline - performance.now())),
+      );
     }
   }
 }
@@ -396,9 +412,10 @@ async function tryReap(
   directory: string,
   canonical: string,
   observed: LockOwner,
-  reaperOwner: LockOwner,
+  pid: number,
   now: () => number,
   staleMs: number,
+  acquisitionDeadline: number,
   isProcessAlive: (pid: number) => boolean | undefined,
   staleRename: (source: string, target: string) => Promise<void>,
   afterReaperPublish?: () => Promise<void>,
@@ -407,6 +424,11 @@ async function tryReap(
   if (now() - observed.acquiredAtMs < staleMs) return false;
   const alive = isProcessAlive(observed.pid);
   if (alive !== false) return false;
+  const reaperOwner: LockOwner = {
+    pid,
+    token: randomUUID(),
+    acquiredAtMs: now(),
+  };
   if (
     !(await claimReaperGeneration(
       directory,
@@ -425,18 +447,23 @@ async function tryReap(
   let movedCanonical: boolean;
   try {
     await afterReaperPublish?.();
-    current = await readOwnerWithRetry(canonical, ownerReadFault).catch(
-      (error: unknown) => {
-        if (
-          error instanceof LedgerError &&
-          (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
-        ) {
-          return undefined;
-        }
-        throw error;
-      },
-    );
-    if (current === undefined || current.token !== observed.token) return false;
+    current = await readOwnerWithRetry(
+      canonical,
+      ownerReadFault,
+      acquisitionDeadline,
+    ).catch((error: unknown) => {
+      if (
+        error instanceof LedgerError &&
+        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+      ) {
+        return undefined;
+      }
+      throw error;
+    });
+    if (current === undefined || current.token !== observed.token) {
+      await relinquishReaperGeneration(directory, observed.token, reaperOwner);
+      return false;
+    }
     if (
       now() - current.acquiredAtMs < staleMs ||
       isProcessAlive(current.pid) !== false
@@ -453,19 +480,27 @@ async function tryReap(
       tombstone,
       current.token,
       staleRename,
+      acquisitionDeadline,
     );
   } catch (error) {
     await relinquishReaperGeneration(directory, observed.token, reaperOwner);
     throw error;
   }
-  if (!movedCanonical) return false;
+  if (!movedCanonical) {
+    await relinquishReaperGeneration(directory, observed.token, reaperOwner);
+    return false;
+  }
   if (current === undefined || tombstone === undefined) {
     throw new LedgerError(
       "LOCK_CORRUPT",
       "Stale recovery moved a lock without retaining its owner identity",
     );
   }
-  const moved = await readOwnerWithRetry(tombstone, ownerReadFault);
+  const moved = await readOwnerWithRetry(
+    tombstone,
+    ownerReadFault,
+    acquisitionDeadline,
+  );
   if (moved.token !== current.token) {
     throw new LedgerError(
       "LOCK_CORRUPT",
@@ -506,12 +541,22 @@ export async function acquireFileLock(
   const staging = join(directory, `.ledger.lock.stage-${token}`);
   const owner: LockOwner = { pid, token, acquiredAtMs: now() };
   const startedAt = performance.now();
+  const acquisitionDeadline = startedAt + timeoutMs;
 
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeOwner(staging, owner);
 
   try {
+    let attemptedPublication = false;
     for (;;) {
+      if (attemptedPublication && performance.now() >= acquisitionDeadline) {
+        throw new LedgerError(
+          "LOCK_TIMEOUT",
+          "Timed out waiting for the ledger lock",
+          { directory },
+        );
+      }
+      attemptedPublication = true;
       try {
         await (options.publishLink ?? link)(staging, canonical);
         try {
@@ -577,7 +622,7 @@ export async function acquireFileLock(
 
       const observed = await readContendedOwner(canonical);
       if (observed === undefined) {
-        if (performance.now() - startedAt >= timeoutMs) {
+        if (performance.now() >= acquisitionDeadline) {
           throw new LedgerError(
             "LOCK_TIMEOUT",
             "Timed out while the contended ledger lock disappeared",
@@ -585,7 +630,10 @@ export async function acquireFileLock(
           );
         }
         await (options.contentionWait ?? delay)(
-          randomDelay(retryMinMs, retryMaxMs),
+          Math.min(
+            randomDelay(retryMinMs, retryMaxMs),
+            Math.max(0, acquisitionDeadline - performance.now()),
+          ),
         );
         continue;
       }
@@ -594,9 +642,10 @@ export async function acquireFileLock(
           directory,
           canonical,
           observed,
-          owner,
+          pid,
           now,
           staleMs,
+          acquisitionDeadline,
           isProcessAlive,
           options.staleRename ?? rename,
           options.afterReaperPublish,
@@ -605,7 +654,7 @@ export async function acquireFileLock(
       ) {
         continue;
       }
-      if (performance.now() - startedAt >= timeoutMs) {
+      if (performance.now() >= acquisitionDeadline) {
         throw new LedgerError(
           "LOCK_TIMEOUT",
           "Timed out waiting for the ledger lock",
@@ -616,7 +665,10 @@ export async function acquireFileLock(
         );
       }
       await (options.contentionWait ?? delay)(
-        randomDelay(retryMinMs, retryMaxMs),
+        Math.min(
+          randomDelay(retryMinMs, retryMaxMs),
+          Math.max(0, acquisitionDeadline - performance.now()),
+        ),
       );
     }
   } catch (error) {
