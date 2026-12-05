@@ -344,6 +344,11 @@ async function moveOwnedCanonical(
   canonical: string,
   token: string,
   operation: "release" | "failed-publication",
+  retirement: {
+    tombstone?: string;
+    removed?: boolean;
+    noOwnedCanonical?: boolean;
+  },
   ownerReadFault?: () => void | Promise<void>,
 ): Promise<string | undefined> {
   const missingCanonical = (): undefined => {
@@ -354,49 +359,60 @@ async function moveOwnedCanonical(
         { expectedToken: token },
       );
     }
+    retirement.noOwnedCanonical = true;
     return undefined;
   };
-  const tombstone = join(
-    directory,
-    `.ledger.lock.${operation}-${token}-${randomUUID()}`,
-  );
-  const deadline = performance.now() + 1_000;
-  for (;;) {
-    let current: LockOwner;
-    try {
-      current = await readOwnerWithRetry(canonical, ownerReadFault);
-    } catch (error) {
-      if (
-        error instanceof LedgerError &&
-        (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
-      ) {
-        return missingCanonical();
-      }
-      throw error;
-    }
-    if (current.token !== token) {
-      if (operation === "failed-publication") return undefined;
-      throw new LedgerError(
-        "LOCK_CORRUPT",
-        "Refusing to release a lock owned by another process",
-        { expectedToken: token, actualToken: current.token },
-      );
-    }
-    try {
-      await rename(canonical, tombstone);
-      break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return missingCanonical();
-      if (
-        (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
-        performance.now() >= deadline
-      ) {
+  if (retirement.noOwnedCanonical === true) return undefined;
+  if (retirement.removed === true) return retirement.tombstone;
+  if (retirement.tombstone === undefined) {
+    const tombstone = join(
+      directory,
+      `.ledger.lock.${operation}-${token}-${randomUUID()}`,
+    );
+    const deadline = performance.now() + 1_000;
+    for (;;) {
+      let current: LockOwner;
+      try {
+        current = await readOwnerWithRetry(canonical, ownerReadFault);
+      } catch (error) {
+        if (
+          error instanceof LedgerError &&
+          (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+        ) {
+          return missingCanonical();
+        }
         throw error;
       }
-      await delay(randomDelay(1, 5));
+      if (current.token !== token) {
+        if (operation === "failed-publication") {
+          retirement.noOwnedCanonical = true;
+          return undefined;
+        }
+        throw new LedgerError(
+          "LOCK_CORRUPT",
+          "Refusing to release a lock owned by another process",
+          { expectedToken: token, actualToken: current.token },
+        );
+      }
+      try {
+        await rename(canonical, tombstone);
+        retirement.tombstone = tombstone;
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return missingCanonical();
+        if (
+          (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") ||
+          performance.now() >= deadline
+        ) {
+          throw error;
+        }
+        await delay(randomDelay(1, 5));
+      }
     }
   }
+  const tombstone = retirement.tombstone;
+  if (tombstone === undefined) return undefined;
   const moved = await readOwnerWithRetry(tombstone, ownerReadFault);
   if (moved.token !== token) {
     throw new LedgerError(
@@ -406,6 +422,44 @@ async function moveOwnedCanonical(
     );
   }
   return tombstone;
+}
+
+async function finishOwnedRetirement(
+  directory: string,
+  canonical: string,
+  token: string,
+  operation: "release" | "failed-publication",
+  retirement: {
+    tombstone?: string;
+    removed?: boolean;
+    noOwnedCanonical?: boolean;
+  },
+  ownerReadFault?: () => void | Promise<void>,
+): Promise<void> {
+  if (retirement.removed !== true) {
+    const tombstone = await moveOwnedCanonical(
+      directory,
+      canonical,
+      token,
+      operation,
+      retirement,
+      ownerReadFault,
+    );
+    if (tombstone === undefined) return;
+    await unlink(tombstone);
+    retirement.removed = true;
+  }
+  await syncDirectory(directory);
+}
+
+function isRetryableSharingViolation(error: unknown): boolean {
+  const underlying =
+    error instanceof LedgerError && error.cause !== undefined
+      ? error.cause
+      : error;
+  if (typeof underlying !== "object" || underlying === null) return false;
+  const code = (underlying as NodeJS.ErrnoException).code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 }
 
 async function tryReap(
@@ -521,6 +575,7 @@ export async function acquireFileLock(
   const retryMinMs = options.retryMinMs ?? 5;
   const retryMaxMs = options.retryMaxMs ?? 25;
   if (
+    ![timeoutMs, staleMs, retryMinMs, retryMaxMs].every(Number.isFinite) ||
     timeoutMs <= 0 ||
     staleMs < 0 ||
     retryMinMs < 0 ||
@@ -587,39 +642,47 @@ export async function acquireFileLock(
             );
           }
         } catch (publicationError) {
-          const failedPublication = await moveOwnedCanonical(
-            directory,
-            canonical,
-            token,
-            "failed-publication",
-            options.ownerReadFault,
-          );
-          if (failedPublication !== undefined) {
-            await unlink(failedPublication);
-            await syncDirectory(directory);
+          const retirement = {};
+          for (;;) {
+            try {
+              await finishOwnedRetirement(
+                directory,
+                canonical,
+                token,
+                "failed-publication",
+                retirement,
+                options.ownerReadFault,
+              );
+              break;
+            } catch (cleanupError) {
+              if (!isRetryableSharingViolation(cleanupError)) {
+                throw cleanupError;
+              }
+              await delay(5);
+            }
           }
           throw publicationError;
         }
-        await (options.stagingCleanup ?? unlink)(staging).catch(
-          () => undefined,
-        );
+        void Promise.resolve()
+          .then(() => (options.stagingCleanup ?? unlink)(staging))
+          .catch(() => undefined);
 
         let releasePromise: Promise<void> | undefined;
+        const retirement = {};
         return {
           token,
           release(): Promise<void> {
             if (releasePromise !== undefined) return releasePromise;
             const currentRelease = (async () => {
-              const tombstone = await moveOwnedCanonical(
+              await finishOwnedRetirement(
                 directory,
                 canonical,
                 token,
                 "release",
+                retirement,
                 options.ownerReadFault,
               );
-              if (tombstone !== undefined) await unlink(tombstone);
               await rm(staging, { force: true }).catch(() => undefined);
-              await syncDirectory(directory);
             })();
             releasePromise = currentRelease;
             void currentRelease.catch(() => {

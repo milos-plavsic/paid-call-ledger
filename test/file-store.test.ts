@@ -78,12 +78,20 @@ async function appendEvents(
 describe("FileLedgerStore durability", () => {
   it("keeps retrying a transient release failure instead of stranding its lock", async () => {
     const directory = await tempDirectory();
-    let releaseFaultUntil = 0;
+    let releasing = false;
+    let releaseReads = 0;
+    let tombstoneFaultUntil = 0;
     const store = new FileLedgerStore({
       directory,
       lockOptions: {
         ownerReadFault: () => {
-          if (performance.now() >= releaseFaultUntil) return;
+          if (!releasing) return;
+          releaseReads += 1;
+          if (releaseReads < 2) return;
+          if (tombstoneFaultUntil === 0) {
+            tombstoneFaultUntil = performance.now() + 1_100;
+          }
+          if (performance.now() >= tombstoneFaultUntil) return;
           const error = new Error("owner read busy") as NodeJS.ErrnoException;
           error.code = "EBUSY";
           throw error;
@@ -92,7 +100,7 @@ describe("FileLedgerStore durability", () => {
     });
 
     await store.transact(async () => {
-      releaseFaultUntil = performance.now() + 1_100;
+      releasing = true;
     });
     const peer = new FileLedgerStore({ directory });
     await expect(peer.transact(async () => "acquired")).resolves.toBe(

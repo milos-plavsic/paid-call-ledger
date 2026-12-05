@@ -317,6 +317,40 @@ it("settles usage for a maximum-length valid attempt identifier", async () => {
   });
 });
 
+it("derives distinct evidence IDs for distinct lone-surrogate attempt IDs", async () => {
+  const attemptIds = ["\ud800", "\ud801"];
+  let sequence = 0;
+  const ledger = await ledgerWithIdFactory((prefix) =>
+    prefix === "att"
+      ? (attemptIds.shift() ?? `att_${++sequence}`)
+      : `${prefix}_${++sequence}_${crypto.randomUUID()}`,
+  );
+  const adapter = new NoLookupSimulatedProvider({
+    scenario: { kind: "success", costMicros: 7, response: "ok" },
+  });
+
+  for (const logicalKey of ["surrogate-a", "surrogate-b"]) {
+    await expect(
+      executePaidCall({
+        ledger,
+        adapter,
+        logicalKey,
+        runId: "run-1",
+        request: { prompt: "hello" },
+        estimatedCostMicros: 10,
+        policy: { mode: "latest" },
+        timeoutMs: 100,
+      }),
+    ).resolves.toMatchObject({ status: "settled" });
+  }
+
+  const state = await ledger.status();
+  expect([...state.attempts.values()].map((attempt) => attempt.status)).toEqual(
+    ["SETTLED", "SETTLED"],
+  );
+  expect(state.evidence.size).toBe(2);
+});
+
 it("persists a late result even when recording the timeout fails", async () => {
   const ledger = await ledgerForTest();
   const expected = new LedgerError("LOCK_TIMEOUT", "injected timeout write");

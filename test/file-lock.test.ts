@@ -156,7 +156,7 @@ describe("acquireFileLock", () => {
     await writeFile(canonical, "{not-json");
 
     await expect(
-      acquireFileLock({ directory, timeoutMs: 20 }),
+      acquireFileLock({ directory, timeoutMs: 1_000 }),
     ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
   });
 
@@ -165,7 +165,7 @@ describe("acquireFileLock", () => {
     await writeFile(join(directory, ".ledger.lock"), "");
 
     await expect(
-      acquireFileLock({ directory, timeoutMs: 20 }),
+      acquireFileLock({ directory, timeoutMs: 1_000 }),
     ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
   });
 
@@ -379,7 +379,7 @@ describe("acquireFileLock", () => {
         },
       }),
     ).rejects.toMatchObject({ code: "EBUSY" });
-    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    const recovered = await acquireFileLock({ directory, timeoutMs: 1_000 });
     await recovered.release();
   });
 
@@ -419,7 +419,7 @@ describe("acquireFileLock", () => {
     failRead = true;
     await lock.release();
 
-    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    const recovered = await acquireFileLock({ directory, timeoutMs: 1_000 });
     await recovered.release();
   });
 
@@ -432,7 +432,7 @@ describe("acquireFileLock", () => {
     expect(second).toBe(first);
     await Promise.all([first, second]);
 
-    const recovered = await acquireFileLock({ directory, timeoutMs: 100 });
+    const recovered = await acquireFileLock({ directory, timeoutMs: 1_000 });
     await recovered.release();
   });
 
@@ -501,6 +501,63 @@ describe("acquireFileLock", () => {
         timeoutMs: 10,
         afterCanonicalPublish: async () => {
           await new Promise((resolve) => setTimeout(resolve, 30));
+        },
+      }),
+    ).rejects.toMatchObject({ code: "LOCK_TIMEOUT" });
+
+    const successor = await acquireFileLock({ directory, timeoutMs: 1_000 });
+    await successor.release();
+  });
+
+  it("does not await advisory staging cleanup on the acquisition path", async () => {
+    const directory = await tempDirectory();
+    let finishCleanup: (() => void) | undefined;
+    const cleanup = new Promise<void>((resolve) => {
+      finishCleanup = resolve;
+    });
+    const acquisition = acquireFileLock({
+      directory,
+      timeoutMs: 2_000,
+      stagingCleanup: async () => cleanup,
+    });
+    const winner = await Promise.race([
+      acquisition.then(() => "acquired" as const),
+      new Promise<"delayed">((resolve) =>
+        setTimeout(() => resolve("delayed"), 500),
+      ),
+    ]);
+    finishCleanup?.();
+    const lock = await acquisition;
+
+    expect(winner).toBe("acquired");
+    await lock.release();
+  });
+
+  it("rejects non-finite timing options before waiting on a lock", async () => {
+    const directory = await tempDirectory();
+    const held = await acquireFileLock({ directory });
+    await expect(
+      acquireFileLock({ directory, timeoutMs: Number.NaN }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await held.release();
+  });
+
+  it("finishes retiring its publication after deadline cleanup contention", async () => {
+    const directory = await tempDirectory();
+    let faultUntil = 0;
+    await expect(
+      acquireFileLock({
+        directory,
+        timeoutMs: 100,
+        afterCanonicalPublish: async () => {
+          faultUntil = performance.now() + 1_100;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        },
+        ownerReadFault: () => {
+          if (performance.now() >= faultUntil) return;
+          const error = new Error("owner read busy") as NodeJS.ErrnoException;
+          error.code = "EBUSY";
+          throw error;
         },
       }),
     ).rejects.toMatchObject({ code: "LOCK_TIMEOUT" });

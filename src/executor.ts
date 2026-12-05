@@ -67,7 +67,7 @@ async function settleProviderResult<Response>(
   late: boolean,
 ): Promise<void> {
   const evidenceId = `ev_provider_${createHash("sha256")
-    .update(attemptId, "utf8")
+    .update(JSON.stringify(attemptId), "utf8")
     .digest("hex")}`;
   const evidenceKind = late ? "late_response" : "provider_response";
   const actor = adapterActor(provider.providerId);
