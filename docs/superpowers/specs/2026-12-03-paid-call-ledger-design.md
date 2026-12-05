@@ -193,6 +193,8 @@ Recovery rules make the two writes monotonic instead of requiring impossible cro
 
 This protocol makes an acknowledged operation durable only after both log and checkpoint are synced while allowing safe roll-forward after a crash. It does not make the checkpoint an independent mutable projection. A consistently rehashed forged suffix can be detected only as a checkpoint-head mismatch, not localized to the attacker's first changed line; exact first-line localization is guaranteed for isolated edits/insertions/deletions and ordinary corruption, which is the supported threat model.
 
+The durability scope is application/worker process failure after the operating system acknowledges writes. The implementation does not promise portable sudden-power-loss survival: Node cannot persist every newly created ancestor entry portably, and Windows can reject directory syncing. Deployments needing that guarantee must durably pre-provision the ledger directory on a tested local storage stack or provide a `LedgerStore` with an explicit power-loss durability contract.
+
 ### Threat model
 
 The chain and checkpoint detect accidental corruption and edits limited to the log, including final-line truncation. They do not authenticate history against an attacker who can rewrite the log and checkpoint together, compute hashes, or replace the library. Stronger deployments should periodically publish/sign the head hash in an independent append-only system (for example, immutable object storage, a transparency service, or a platform audit log).

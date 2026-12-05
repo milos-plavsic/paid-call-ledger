@@ -28,6 +28,7 @@ Within one correctly protected local ledger directory on one host:
 - A local hash chain is tamper-evident, not tamper-proof. Someone who can rewrite both `ledger.jsonl` and `head.json` and recompute hashes can forge history.
 - It does not coordinate multiple machines, network filesystems, unrelated PID namespaces, or distributed workers. Use a transactional database-backed store for that.
 - Pre-call caps bound accepted estimates. Measured provider usage may exceed an estimate; settlement records that truth and status reports the over-cap condition.
+- Crash recovery covers process termination after the local filesystem has acknowledged the writes. It does not claim portable sudden-power-loss durability: Node cannot portably persist a newly created directory's parent entry, and Windows may not permit directory `fsync`.
 - It is not a billing system, invoice reconciler, currency converter, credential store, or provider SDK.
 
 ## Requirements and installation
@@ -153,6 +154,8 @@ The ledger directory contains:
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
 Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. A resumed recovery accepts only the quarantined bytes or a byte prefix of its exact recovery event; changed bytes fail closed. After a crash at any later boundary, the next mutating operation resumes that intent.
+
+Here, “durable” means recoverable after an application/worker process crash once the operating system has acknowledged the writes. Power-loss guarantees depend on the filesystem, mount/cache configuration, storage hardware, and platform support for syncing directories. If sudden-power-loss durability is required, provision the ledger directory ahead of use on a tested local journaling filesystem, ensure its parent entry is persisted by deployment, and validate the complete storage stack with fault testing; otherwise use a transactional store with documented durability guarantees.
 
 `status` and `verify` are lock-free, read-only inspections: they never create or repair storage. They double-read checkpoint and intent generations and retry during an active mutation, so the returned view is internally coherent; status returns the last checkpointed state while an append is in progress. Verification checks the physical checkpointed log before reporting a generic pending intent, so damage still names its actual line. An intent without its log/checkpoint is corruption, not an empty ledger. Windows sharing violations during atomic replacement and inspection receive bounded retries. Log lines must use the library's canonical UTF-8 JSON encoding, which makes duplicate properties and invalid UTF-8 integrity failures rather than parser-dependent interpretations. Divergence at or before the checkpoint fails closed.
 

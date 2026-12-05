@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { LedgerError } from "../src/domain/errors.js";
 import { executePaidCall } from "../src/executor.js";
 import { PaidCallLedger } from "../src/ledger.js";
 import {
@@ -24,6 +25,28 @@ async function ledgerForTest(): Promise<PaidCallLedger> {
   cleanup.push(directory);
   const ledger = new PaidCallLedger({
     store: new FileLedgerStore({ directory }),
+  });
+  await ledger.initialize({ ledgerId: "ledger_1", currency: "USD" });
+  await ledger.configurePolicy({
+    runCapMicros: 1_000,
+    dayCapMicros: 1_000,
+    reservationTtlMs: 60_000,
+  });
+  return ledger;
+}
+
+async function ledgerWithIdFactory(
+  idFactory: (prefix: string) => string,
+): Promise<PaidCallLedger> {
+  const directory = join(
+    tmpdir(),
+    `paid-call-ledger-executor-${process.pid}-${crypto.randomUUID()}`,
+  );
+  await mkdir(directory, { recursive: true });
+  cleanup.push(directory);
+  const ledger = new PaidCallLedger({
+    store: new FileLedgerStore({ directory }),
+    idFactory,
   });
   await ledger.initialize({ ledgerId: "ledger_1", currency: "USD" });
   await ledger.configurePolicy({
@@ -264,6 +287,71 @@ it("settles usage for a maximum-length provider identifier", async () => {
   expect((await ledger.status()).attempts.get(result.attemptId)).toMatchObject({
     status: "SETTLED",
     effectiveCostMicros: 7n,
+  });
+});
+
+it("settles usage for a maximum-length valid attempt identifier", async () => {
+  let sequence = 0;
+  const ledger = await ledgerWithIdFactory((prefix) =>
+    prefix === "att"
+      ? "a".repeat(256)
+      : `${prefix}_${++sequence}_${crypto.randomUUID()}`,
+  );
+  const result = await executePaidCall({
+    ledger,
+    adapter: new NoLookupSimulatedProvider({
+      scenario: { kind: "success", costMicros: 7, response: "ok" },
+    }),
+    logicalKey: "logical-max-attempt",
+    runId: "run-1",
+    request: { prompt: "hello" },
+    estimatedCostMicros: 10,
+    policy: { mode: "latest" },
+    timeoutMs: 100,
+  });
+
+  expect(result.status).toBe("settled");
+  expect((await ledger.status()).attempts.get(result.attemptId)).toMatchObject({
+    status: "SETTLED",
+    effectiveCostMicros: 7n,
+  });
+});
+
+it("persists a late result even when recording the timeout fails", async () => {
+  const ledger = await ledgerForTest();
+  const expected = new LedgerError("LOCK_TIMEOUT", "injected timeout write");
+  Object.defineProperty(ledger, "markInconclusive", {
+    value: async () => Promise.reject(expected),
+  });
+
+  await expect(
+    executePaidCall({
+      ledger,
+      adapter: new NoLookupSimulatedProvider({
+        scenario: {
+          kind: "late_success",
+          delayMs: 30,
+          costMicros: 19,
+          response: "late",
+        },
+      }),
+      logicalKey: "logical-timeout-write-failure",
+      runId: "run-1",
+      request: { prompt: "hello" },
+      estimatedCostMicros: 100,
+      policy: { mode: "latest" },
+      timeoutMs: 5,
+    }),
+  ).rejects.toBe(expected);
+
+  await waitFor(async () => {
+    const [attempt] = (await ledger.status()).attempts.values();
+    return attempt?.status === "SETTLED";
+  });
+  const [attempt] = (await ledger.status()).attempts.values();
+  expect(attempt).toMatchObject({
+    status: "SETTLED",
+    effectiveCostMicros: 19n,
   });
 });
 

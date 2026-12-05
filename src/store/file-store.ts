@@ -86,6 +86,8 @@ export interface FileLedgerLockOptions {
   readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
   /** @internal Test hook for staging cleanup faults. */
   readonly stagingCleanup?: (path: string) => Promise<void>;
+  /** @internal Test hook for ownership-read faults. */
+  readonly ownerReadFault?: () => void | Promise<void>;
 }
 
 export interface FileLedgerStoreOptions {
@@ -142,6 +144,33 @@ async function readOptional(path: string): Promise<Buffer | undefined> {
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  }
+}
+
+function isRetryableSharingViolation(error: unknown): boolean {
+  const underlying =
+    error instanceof LedgerError && error.cause !== undefined
+      ? error.cause
+      : error;
+  if (typeof underlying !== "object" || underlying === null) return false;
+  const code = (underlying as NodeJS.ErrnoException).code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+
+async function releaseStoreLock(lock: {
+  release(): Promise<void>;
+}): Promise<void> {
+  for (;;) {
+    try {
+      await lock.release();
+      return;
+    } catch (error) {
+      if (!isRetryableSharingViolation(error)) throw error;
+      // The process still owns the canonical token. Dropping the handle would
+      // strand a live-PID lock, so fail closed and keep retiring it until the
+      // transient sharing violation clears.
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
   }
 }
@@ -1022,7 +1051,7 @@ export class FileLedgerStore implements LedgerStore {
         active = false;
       }
     } finally {
-      await lock.release();
+      await releaseStoreLock(lock);
     }
   }
 

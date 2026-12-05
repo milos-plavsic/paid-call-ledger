@@ -521,7 +521,7 @@ export async function acquireFileLock(
   const retryMinMs = options.retryMinMs ?? 5;
   const retryMaxMs = options.retryMaxMs ?? 25;
   if (
-    timeoutMs < 0 ||
+    timeoutMs <= 0 ||
     staleMs < 0 ||
     retryMinMs < 0 ||
     retryMaxMs < retryMinMs
@@ -547,30 +547,43 @@ export async function acquireFileLock(
   await writeOwner(staging, owner);
 
   try {
-    let attemptedPublication = false;
     for (;;) {
-      if (attemptedPublication && performance.now() >= acquisitionDeadline) {
+      if (performance.now() >= acquisitionDeadline) {
         throw new LedgerError(
           "LOCK_TIMEOUT",
           "Timed out waiting for the ledger lock",
           { directory },
         );
       }
-      attemptedPublication = true;
       try {
         await (options.publishLink ?? link)(staging, canonical);
         try {
           await options.afterCanonicalPublish?.();
+          if (performance.now() >= acquisitionDeadline) {
+            throw new LedgerError(
+              "LOCK_TIMEOUT",
+              "Timed out while publishing the ledger lock",
+              { directory },
+            );
+          }
           await syncDirectory(directory);
           const published = await readOwnerWithRetry(
             canonical,
             options.ownerReadFault,
+            acquisitionDeadline,
           );
           if (published.token !== token) {
             throw new LedgerError(
               "LOCK_CORRUPT",
               "Published lock ownership could not be verified",
               { expectedToken: token, actualToken: published.token },
+            );
+          }
+          if (performance.now() >= acquisitionDeadline) {
+            throw new LedgerError(
+              "LOCK_TIMEOUT",
+              "Timed out while publishing the ledger lock",
+              { directory },
             );
           }
         } catch (publicationError) {
@@ -595,7 +608,8 @@ export async function acquireFileLock(
         return {
           token,
           release(): Promise<void> {
-            releasePromise ??= (async () => {
+            if (releasePromise !== undefined) return releasePromise;
+            const currentRelease = (async () => {
               const tombstone = await moveOwnedCanonical(
                 directory,
                 canonical,
@@ -607,7 +621,13 @@ export async function acquireFileLock(
               await rm(staging, { force: true }).catch(() => undefined);
               await syncDirectory(directory);
             })();
-            return releasePromise;
+            releasePromise = currentRelease;
+            void currentRelease.catch(() => {
+              if (releasePromise === currentRelease) {
+                releasePromise = undefined;
+              }
+            });
+            return currentRelease;
           },
         };
       } catch (error) {

@@ -76,6 +76,30 @@ async function appendEvents(
 }
 
 describe("FileLedgerStore durability", () => {
+  it("keeps retrying a transient release failure instead of stranding its lock", async () => {
+    const directory = await tempDirectory();
+    let releaseFaultUntil = 0;
+    const store = new FileLedgerStore({
+      directory,
+      lockOptions: {
+        ownerReadFault: () => {
+          if (performance.now() >= releaseFaultUntil) return;
+          const error = new Error("owner read busy") as NodeJS.ErrnoException;
+          error.code = "EBUSY";
+          throw error;
+        },
+      },
+    });
+
+    await store.transact(async () => {
+      releaseFaultUntil = performance.now() + 1_100;
+    });
+    const peer = new FileLedgerStore({ directory });
+    await expect(peer.transact(async () => "acquired")).resolves.toBe(
+      "acquired",
+    );
+  });
+
   it("holds the lock for an admitted append when the callback rejects", async () => {
     const directory = await tempDirectory();
     let signalWriteStarted: (() => void) | undefined;

@@ -181,7 +181,7 @@ describe("acquireFileLock", () => {
     });
     await lock.release();
 
-    const successor = await acquireFileLock({ directory, timeoutMs: 100 });
+    const successor = await acquireFileLock({ directory, timeoutMs: 1_000 });
     await successor.release();
   });
 
@@ -233,7 +233,7 @@ describe("acquireFileLock", () => {
       directory,
       now: () => 10_000,
       staleMs: 1_000,
-      timeoutMs: 100,
+      timeoutMs: 2_000,
       retryMinMs: 1,
       retryMaxMs: 2,
       isProcessAlive: () => false,
@@ -448,7 +448,7 @@ describe("acquireFileLock", () => {
           error.code = "EPERM";
           throw error;
         },
-        timeoutMs: 10,
+        timeoutMs: 1_000,
       }),
     ).rejects.toMatchObject({ code: "EPERM" });
   });
@@ -470,5 +470,42 @@ describe("acquireFileLock", () => {
     await held.release();
 
     await expect(outcome).resolves.toMatchObject({ code: "LOCK_TIMEOUT" });
+  });
+
+  it("can retry release after a transient release failure", async () => {
+    const directory = await tempDirectory();
+    let failOwnerReads = false;
+    const lock = await acquireFileLock({
+      directory,
+      ownerReadFault: () => {
+        if (!failOwnerReads) return;
+        const error = new Error("owner read busy") as NodeJS.ErrnoException;
+        error.code = "EBUSY";
+        throw error;
+      },
+    });
+    failOwnerReads = true;
+    await expect(lock.release()).rejects.toMatchObject({ code: "EBUSY" });
+    failOwnerReads = false;
+
+    await expect(lock.release()).resolves.toBeUndefined();
+    const successor = await acquireFileLock({ directory, timeoutMs: 1_000 });
+    await successor.release();
+  });
+
+  it("does not return a lock after post-publication work exceeds the deadline", async () => {
+    const directory = await tempDirectory();
+    await expect(
+      acquireFileLock({
+        directory,
+        timeoutMs: 10,
+        afterCanonicalPublish: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        },
+      }),
+    ).rejects.toMatchObject({ code: "LOCK_TIMEOUT" });
+
+    const successor = await acquireFileLock({ directory, timeoutMs: 1_000 });
+    await successor.release();
   });
 });

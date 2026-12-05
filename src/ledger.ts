@@ -678,8 +678,17 @@ export class PaidCallLedger {
         });
       }
       if (attempt.decision !== undefined) {
+        const normalizedExisting =
+          attempt.decision.outcome === "not_sent"
+            ? { ...attempt.decision, costMicros: 0 }
+            : attempt.decision;
+        const normalizedRequested =
+          parsed.decision.outcome === "not_sent"
+            ? { ...parsed.decision, costMicros: 0 }
+            : parsed.decision;
         if (
-          JSON.stringify(attempt.decision) === JSON.stringify(parsed.decision)
+          JSON.stringify(normalizedExisting) ===
+          JSON.stringify(normalizedRequested)
         ) {
           return attempt;
         }

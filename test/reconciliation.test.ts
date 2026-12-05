@@ -441,6 +441,35 @@ describe("evidence-backed reconciliation", () => {
     ).rejects.toMatchObject({ code: "CONFLICTING_RESOLUTION" });
   });
 
+  it("treats omitted and explicit zero not_sent costs as the same decision", async () => {
+    const attempt = await inconclusive();
+    await ledger.recordEvidence({
+      evidenceId: "ev_not_sent_idempotent",
+      attemptId: attempt.attemptId,
+      kind: "late_response",
+      provider: attempt.provider,
+      verdict: "not_sent",
+      reference: "request never left the process",
+      digest: digest("not-sent-idempotent"),
+      recordedBy: "adapter",
+    });
+    const base = {
+      outcome: "not_sent" as const,
+      decidedBy: "late_response" as const,
+      actor: "adapter",
+      rationale: "Late transport result proves no request was sent",
+      evidenceIds: ["ev_not_sent_idempotent"],
+    };
+    await ledger.resolve({ attemptId: attempt.attemptId, decision: base });
+    const eventCount = (await ledger.status()).eventCount;
+
+    await ledger.resolve({
+      attemptId: attempt.attemptId,
+      decision: { ...base, costMicros: 0 },
+    });
+    expect((await ledger.status()).eventCount).toBe(eventCount);
+  });
+
   it("rejects reuse of an evidence ID with different window metadata", async () => {
     await ledger.recordEvidence({
       evidenceId: "ev_window",

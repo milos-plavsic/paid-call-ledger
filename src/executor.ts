@@ -66,7 +66,9 @@ async function settleProviderResult<Response>(
   result: ProviderCallResult<Response>,
   late: boolean,
 ): Promise<void> {
-  const evidenceId = `ev_${attemptId}_provider_result`;
+  const evidenceId = `ev_provider_${createHash("sha256")
+    .update(attemptId, "utf8")
+    .digest("hex")}`;
   const evidenceKind = late ? "late_response" : "provider_response";
   const actor = adapterActor(provider.providerId);
   await ledger.recordEvidence({
@@ -196,13 +198,14 @@ export async function executePaidCall<Request, Response>(
       : { status: "not_sent", attemptId: reservation.attemptId };
   }
 
-  await input.ledger.markInconclusive({
+  const inconclusiveWrite = input.ledger.markInconclusive({
     attemptId: reservation.attemptId,
     reason: "timeout",
   });
   void providerPromise
     .then(
       async (lateResult) => {
+        await inconclusiveWrite.catch(() => undefined);
         await settleProviderResult(
           input.ledger,
           reservation.attemptId,
@@ -220,5 +223,6 @@ export async function executePaidCall<Request, Response>(
         // Observability hooks must not create another unhandled rejection.
       }
     });
+  await inconclusiveWrite;
   return { status: "inconclusive", attemptId: reservation.attemptId };
 }
