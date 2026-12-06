@@ -114,6 +114,13 @@ export class SqlLedgerStore implements LedgerStore {
     const state = replayEvents(events);
     const sequence = toNumber(head.sequence);
     if (sequence !== events.length || head.head_hash !== state.headHash) {
+      if (!lockHead) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "SQL ledger changed during read; retrying",
+          { line: 1 },
+        );
+      }
       throw new LedgerError(
         "INTEGRITY_ERROR",
         "SQL ledger checkpoint does not match its event history",
@@ -211,7 +218,7 @@ export class SqlLedgerStore implements LedgerStore {
             [this.#ledgerKey],
           );
           if (result.rows[0] === undefined) return replayEvents([]);
-          return (await this.#load(client, false)).state;
+          return (await this.#load(client, attempt < 2 ? false : true)).state;
         });
       } catch (error) {
         lastError = error;
