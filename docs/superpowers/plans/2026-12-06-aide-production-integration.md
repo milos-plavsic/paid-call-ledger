@@ -28,6 +28,7 @@
 ### Task 1: Pricing and Aide adapter
 
 **Files:**
+
 - Create: `src/pricing.ts`
 - Create: `src/aide-adapter.ts`
 - Test: `test/pricing.test.ts`
@@ -43,6 +44,7 @@
 ### Task 2: SQL store and migration
 
 **Files:**
+
 - Create: `src/store/sql-store.ts`
 - Create: `sql/001_paid_call_ledger.sql`
 - Create: `test/sql-store.test.ts`
@@ -58,6 +60,7 @@
 ### Task 3: Runtime compatibility, docs, and Aide integration contract
 
 **Files:**
+
 - Modify: `package.json`, `package-lock.json`, `README.md`, `docs/design-decisions.md`
 - Create: `docs/aide-integration.md`
 - Modify: `.github/workflows/ci.yml`
