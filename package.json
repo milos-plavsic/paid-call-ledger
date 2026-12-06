@@ -33,6 +33,7 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run clean && tsc -p tsconfig.build.json",
     "format": "prettier --write .",
+    "prepare": "npm run build",
     "format:check": "prettier --check .",
     "check": "npm run format:check && npm run typecheck && npm test"
   },
