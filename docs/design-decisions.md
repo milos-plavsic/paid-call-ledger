@@ -54,11 +54,21 @@ Provider call and lookup results cross strict discriminated-union schemas. Looku
 
 Reservations have no implicit cap-selection default. `exact` refuses when the revision changed while waiting; `latest` explicitly adopts the policy observed inside the lock. This prevents configuration races from silently changing authorization.
 
+## Shared production storage and AideLabs boundary
+
+The JSONL store remains the auditable reference implementation for a single host. AideLabs runs separate API and worker processes and already owns a PostgreSQL pool, so `SqlLedgerStore` stores the same immutable event stream in PostgreSQL and receives the host's transaction callback. `SELECT ... FOR UPDATE` on one ledger head serializes cap checks and appends; the ledger does not create a second pool or add `pg` as a runtime dependency. The migration keeps event payloads in JSONB and retains sequence, previous hash, event hash, and a checkpoint head for verification. The Aide adapter requires versioned token pricing and refuses missing usage or currency mismatches as inconclusive.
+
+Zod is intentionally not shared across package boundaries: the ledger validates with Zod 4, while Aide currently uses Zod 3. Plain typed values cross the boundary, avoiding schema-instance/version coupling.
+
+## Replay growth
+
+Replay is intentionally simple and auditable for the first release. It starts to matter operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, add periodic snapshots/checkpoints as disposable caches anchored to an event hash, retain the full append-only history, and verify the snapshot by replaying from its anchor. A background compaction/index can accelerate status reads but must never replace the immutable log.
+
 ## What more time would buy
 
 - Property-based/state-machine testing across longer random transition and crash sequences.
 - Performance benchmarks and a validated snapshot cache.
-- A transactional SQL store for multi-host platform use.
+- Read-only SQL snapshots and benchmarked snapshot acceleration for very large ledgers.
 - Periodic signed head anchoring and key-rotation guidance.
 - Provider-specific adapters and billing-report importers, kept outside the core package.
 - Broader filesystem fault injection on Linux and Windows CI hosts.

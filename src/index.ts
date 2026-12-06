@@ -63,6 +63,26 @@ export {
   type FileLedgerLockOptions,
   type FileLedgerStoreOptions,
 } from "./store/file-store.js";
+export {
+  ModelPricingTable,
+  type CalculateCostInput,
+  type PricingEntry,
+  type TokenUsage,
+} from "./pricing.js";
+export {
+  createAideProviderAdapter,
+  executeAideModelCall,
+  type AideModelProvider,
+  type AideModelResponse,
+  type ExecuteAideModelCallInput,
+} from "./aide-adapter.js";
+export {
+  SqlLedgerStore,
+  type SqlClient,
+  type SqlLedgerStoreOptions,
+  type SqlQueryResult,
+  type SqlTransactionDatabase,
+} from "./store/sql-store.js";
 export type {
   LedgerStore,
   LedgerTransaction,

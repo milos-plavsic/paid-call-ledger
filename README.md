@@ -33,7 +33,7 @@ Within one correctly protected local ledger directory on one host:
 
 ## Requirements and installation
 
-- Node.js 22
+- Node.js 22–24 (the package declares `>=22 <25`; AideLabs runs Node 24)
 - ESM
 
 ```sh
@@ -44,6 +44,10 @@ npm run build
 ```
 
 The repository is currently the source of truth; publishing to npm is not part of this delivery. Consumers can also install a tarball produced by `npm pack`.
+
+For a multi-process or multi-host deployment such as AideLabs, use `SqlLedgerStore` with the PostgreSQL transaction pool already owned by the host application and apply `sql/001_paid_call_ledger.sql`. `FileLedgerStore` remains the simple local/single-host implementation. The SQL adapter never creates a second connection pool or adds a database runtime dependency; the host supplies a transaction callback, so cap checks and event appends execute under one database transaction.
+
+The Aide model boundary is `executeAideModelCall`: it requires measured input/output token usage and a versioned `ModelPricingTable`. Missing usage or unknown pricing remains `INCONCLUSIVE`; it is never treated as a zero-cost success. Pricing revisions and a digest of the provider result are retained in settlement evidence.
 
 ## Quick start
 

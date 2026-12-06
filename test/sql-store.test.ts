@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+
+import { PaidCallLedger } from "../src/ledger.js";
+import {
+  SqlLedgerStore,
+  type SqlClient,
+  type SqlQueryResult,
+} from "../src/store/sql-store.js";
+
+type Row = Record<string, unknown>;
+
+class FakeSqlDatabase {
+  readonly events: Row[] = [];
+  head: Row | undefined;
+
+  async transaction<T>(
+    callback: (client: SqlClient) => Promise<T>,
+  ): Promise<T> {
+    return callback({
+      query: async <R = Row>(text: string, values: readonly unknown[] = []) => {
+        if (text.startsWith("INSERT INTO paid_call_ledger_heads")) {
+          this.head ??= {
+            ledger_key: values[0],
+            sequence: 0,
+            head_hash: "0".repeat(64),
+          };
+          return { rows: [], rowCount: 1 } as SqlQueryResult<R>;
+        }
+        if (text.startsWith("SELECT ledger_key"))
+          return { rows: this.head ? [this.head] : [] } as SqlQueryResult<R>;
+        if (text.startsWith("SELECT sequence, event"))
+          return { rows: this.events } as SqlQueryResult<R>;
+        if (text.startsWith("INSERT INTO paid_call_ledger_events")) {
+          this.events.push({ sequence: values[1], event: values[4] });
+          return { rows: [], rowCount: 1 } as SqlQueryResult<R>;
+        }
+        if (text.startsWith("UPDATE paid_call_ledger_heads")) {
+          if (!this.head) throw new Error("missing head");
+          this.head["sequence"] = values[0];
+          this.head["head_hash"] = values[1];
+          return { rows: [], rowCount: 1 } as SqlQueryResult<R>;
+        }
+        throw new Error(`unexpected SQL: ${text}`);
+      },
+    });
+  }
+}
+
+describe("SqlLedgerStore", () => {
+  it("persists and replays the same events through an injected transaction client", async () => {
+    const database = new FakeSqlDatabase();
+    const store = new SqlLedgerStore({ ledgerKey: "aide-prod", database });
+    const ledger = new PaidCallLedger({ store });
+    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 100,
+      reservationTtlMs: 60_000,
+    });
+
+    const restored = new PaidCallLedger({
+      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+    });
+    expect((await restored.status()).policy?.dayCapMicros).toBe(100);
+    expect(database.events).toHaveLength(2);
+  });
+});
