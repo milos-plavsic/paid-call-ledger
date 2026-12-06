@@ -100,9 +100,7 @@ export function createAideProviderAdapter<Request, Response>(input: {
         kind: "success",
         response: result,
         costMicros: cost.costMicros,
-        reference:
-          result.reference ??
-          `aide:model:${input.providerId}:${result.model}:pricing:${input.pricingRevision}:${digest(result)}`,
+        reference: `aide:model:${input.providerId}:${result.model}:pricing:${input.pricingRevision}:provider:${digest(result.reference ?? "")}:result:${digest(result)}`,
       };
       return settled;
     },

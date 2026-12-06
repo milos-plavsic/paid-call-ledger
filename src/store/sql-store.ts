@@ -122,6 +122,24 @@ export class SqlLedgerStore implements LedgerStore {
         },
       );
     }
+    if (!lockHead) {
+      const confirmation = await client.query<HeadRow>(
+        "SELECT ledger_key, sequence, head_hash FROM paid_call_ledger_heads WHERE ledger_key = $1",
+        [this.#ledgerKey],
+      );
+      const confirmed = confirmation.rows[0];
+      if (
+        confirmed === undefined ||
+        toNumber(confirmed.sequence) !== sequence ||
+        confirmed.head_hash !== head.head_hash
+      ) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "SQL ledger changed during read; retrying",
+          { line: 1 },
+        );
+      }
+    }
     return { state, head };
   }
 
@@ -184,14 +202,27 @@ export class SqlLedgerStore implements LedgerStore {
   }
 
   public async read(): Promise<LedgerState> {
-    return this.#database.transaction(async (client) => {
-      const result = await client.query<HeadRow>(
-        "SELECT ledger_key, sequence, head_hash FROM paid_call_ledger_heads WHERE ledger_key = $1",
-        [this.#ledgerKey],
-      );
-      if (result.rows[0] === undefined) return replayEvents([]);
-      return (await this.#load(client, false)).state;
-    });
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await this.#database.transaction(async (client) => {
+          const result = await client.query<HeadRow>(
+            "SELECT ledger_key, sequence, head_hash FROM paid_call_ledger_heads WHERE ledger_key = $1",
+            [this.#ledgerKey],
+          );
+          if (result.rows[0] === undefined) return replayEvents([]);
+          return (await this.#load(client, false)).state;
+        });
+      } catch (error) {
+        lastError = error;
+        if (
+          !(error instanceof LedgerError) ||
+          !error.message.includes("changed during read")
+        )
+          throw error;
+      }
+    }
+    throw lastError;
   }
 
   public async verify(): Promise<VerificationResult> {
