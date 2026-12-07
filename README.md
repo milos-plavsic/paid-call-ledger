@@ -164,7 +164,7 @@ Here, “durable” means recoverable after an application/worker process crash 
 
 `status` and `verify` are lock-free, read-only inspections: they never create or repair storage. They double-read checkpoint and intent generations and retry during an active mutation, so the returned view is internally coherent; status returns the last checkpointed state while an append is in progress. Verification checks the physical checkpointed log before reporting a generic pending intent, so damage still names its actual line. An intent without its log/checkpoint is corruption, not an empty ledger. Windows sharing violations during atomic replacement and inspection receive bounded retries. Log lines must use the library's canonical UTF-8 JSON encoding, which makes duplicate properties and invalid UTF-8 integrity failures rather than parser-dependent interpretations. Divergence at or before the checkpoint fails closed.
 
-Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, and any present intent file together. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
+Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, any present intent file, and `snapshot.json` together; the snapshot is optional and can be rebuilt. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
 
 For stronger tamper evidence, periodically sign and publish the head hash to an independent append-only audit system or immutable object store.
 
