@@ -62,7 +62,7 @@ Zod is intentionally not shared across package boundaries: the ledger validates 
 
 ## Replay growth
 
-The file store now persists a schema-versioned snapshot containing derived state, covered sequence, covered hash, and a state digest. Reads validate the complete event/hash chain, verify the snapshot anchor and digest, and apply only the suffix after the snapshot; malformed or mismatched snapshots fall back to full replay. `verify` never trusts the cache. Replay still matters operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, schedule snapshot refreshes in a background maintenance process and add read projections or SQL snapshots, while retaining the full append-only history.
+The file store now persists a schema-versioned snapshot containing derived state, covered sequence, covered hash, a state digest, and an HMAC keyed by a secret outside the ledger directory. Reads validate the complete event/hash chain, verify the HMAC, snapshot anchor, and digest, and apply only the suffix after the snapshot; malformed or mismatched snapshots fall back to full replay. Without the external key, the cache is ignored. `verify` never trusts the cache. Replay still matters operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, schedule snapshot refreshes in a background maintenance process and add read projections or SQL snapshots, while retaining the full append-only history.
 
 ## What more time would buy
 

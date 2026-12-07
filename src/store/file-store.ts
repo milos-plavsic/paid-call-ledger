@@ -104,6 +104,8 @@ export interface FileLedgerStoreOptions {
   readonly faultInjector?: (stage: FileStoreFaultStage) => void | Promise<void>;
   /** Refresh the derived snapshot after this many committed events. */
   readonly snapshotIntervalEvents?: number;
+  /** Secret kept outside the ledger directory; snapshots are ignored without it. */
+  readonly snapshotIntegrityKey?: string | Buffer;
 }
 
 interface ParsedLog {
@@ -196,10 +198,11 @@ function sameBuffer(
 
 function decodeOptionalSnapshot(
   raw: Buffer | undefined,
+  key: Buffer | undefined,
 ): LedgerSnapshot | undefined {
-  if (raw === undefined) return undefined;
+  if (raw === undefined || key === undefined) return undefined;
   try {
-    return parseSnapshot(utf8Decoder.decode(raw));
+    return parseSnapshot(utf8Decoder.decode(raw), key);
   } catch {
     return undefined;
   }
@@ -384,6 +387,7 @@ export class FileLedgerStore implements LedgerStore {
   readonly #faultInjector:
     ((stage: FileStoreFaultStage) => void | Promise<void>) | undefined;
   readonly #snapshotIntervalEvents: number;
+  readonly #snapshotIntegrityKey: Buffer | undefined;
 
   public constructor(options: FileLedgerStoreOptions) {
     this.#directory = options.directory;
@@ -402,6 +406,21 @@ export class FileLedgerStore implements LedgerStore {
       .positive()
       .safe()
       .parse(options.snapshotIntervalEvents ?? 256);
+    if (options.snapshotIntegrityKey === undefined) {
+      this.#snapshotIntegrityKey = undefined;
+    } else {
+      const key =
+        typeof options.snapshotIntegrityKey === "string"
+          ? Buffer.from(options.snapshotIntegrityKey, "utf8")
+          : Buffer.from(options.snapshotIntegrityKey);
+      if (key.length < 16) {
+        throw new LedgerError(
+          "VALIDATION_ERROR",
+          "snapshotIntegrityKey must contain at least 16 bytes",
+        );
+      }
+      this.#snapshotIntegrityKey = key;
+    }
   }
 
   async #captureInspectionSnapshot(): Promise<InspectionSnapshot> {
@@ -518,7 +537,10 @@ export class FileLedgerStore implements LedgerStore {
     );
     const handle = await open(temporary, "wx", 0o600);
     try {
-      await handle.writeFile(serializeSnapshot(state), "utf8");
+      await handle.writeFile(
+        serializeSnapshot(state, this.#snapshotIntegrityKey!),
+        "utf8",
+      );
       await handle.sync();
     } catch (error) {
       await unlink(temporary).catch(() => undefined);
@@ -535,6 +557,7 @@ export class FileLedgerStore implements LedgerStore {
   }
 
   async #refreshSnapshot(state: LedgerState): Promise<void> {
+    if (this.#snapshotIntegrityKey === undefined) return;
     if (
       state.eventCount === 0 ||
       state.eventCount % this.#snapshotIntervalEvents !== 0
@@ -1177,7 +1200,7 @@ export class FileLedgerStore implements LedgerStore {
     const buffer = snapshot.log;
     const cachedSnapshot =
       snapshot.appendIntent === undefined
-        ? decodeOptionalSnapshot(snapshot.snapshot)
+        ? decodeOptionalSnapshot(snapshot.snapshot, this.#snapshotIntegrityKey)
         : undefined;
     const parsed = parseCompleteLines(
       buffer,

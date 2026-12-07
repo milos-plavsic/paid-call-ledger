@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 import {
   providerIdentitySchema,
@@ -101,6 +101,7 @@ const snapshotSchema = z
     sequence: safeInt,
     headHash: z.string().regex(/^[a-f0-9]{64}$/u),
     stateHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    integrityTag: z.string().regex(/^[a-f0-9]{64}$/u),
     state: stateSchema,
   })
   .strict();
@@ -110,12 +111,28 @@ export interface LedgerSnapshot {
   readonly sequence: number;
   readonly headHash: string;
   readonly stateHash: string;
+  readonly integrityTag: string;
   readonly state: LedgerState;
 }
 
 function hashState(state: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(state), "utf8")
+    .digest("hex");
+}
+
+function integrityTag(
+  snapshot: {
+    readonly schemaVersion: 1;
+    readonly sequence: number;
+    readonly headHash: string;
+    readonly stateHash: string;
+    readonly state: unknown;
+  },
+  key: Buffer,
+): string {
+  return createHmac("sha256", key)
+    .update(JSON.stringify(snapshot), "utf8")
     .digest("hex");
 }
 
@@ -130,7 +147,7 @@ function snapshotEvidence(evidence: EvidenceState) {
   return { ...evidence };
 }
 
-export function serializeSnapshot(state: LedgerState): string {
+export function serializeSnapshot(state: LedgerState, key: Buffer): string {
   const statePayload = {
     ...(state.ledgerId === undefined ? {} : { ledgerId: state.ledgerId }),
     ...(state.currency === undefined ? {} : { currency: state.currency }),
@@ -145,17 +162,25 @@ export function serializeSnapshot(state: LedgerState): string {
     eventCount: state.eventCount,
     headHash: state.headHash,
   };
-  const snapshot = {
+  const unsignedSnapshot = {
     schemaVersion: 1 as const,
     sequence: state.eventCount,
     headHash: state.headHash,
     stateHash: hashState(statePayload),
     state: statePayload,
   };
+  const snapshot = {
+    ...unsignedSnapshot,
+    integrityTag: integrityTag(unsignedSnapshot, key),
+  };
   return `${JSON.stringify(snapshot)}\n`;
 }
 
-export function parseSnapshot(raw: string): LedgerSnapshot | undefined {
+export function parseSnapshot(
+  raw: string,
+  key: Buffer | undefined,
+): LedgerSnapshot | undefined {
+  if (key === undefined) return undefined;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw) as unknown;
@@ -164,6 +189,16 @@ export function parseSnapshot(raw: string): LedgerSnapshot | undefined {
   }
   const parsed = snapshotSchema.safeParse(parsedJson);
   if (!parsed.success) return undefined;
+  const { integrityTag: suppliedTag, ...unsignedSnapshot } = parsed.data;
+  const expectedTag = integrityTag(unsignedSnapshot, key);
+  const supplied = Buffer.from(suppliedTag, "hex");
+  const expected = Buffer.from(expectedTag, "hex");
+  if (
+    supplied.length !== expected.length ||
+    !timingSafeEqual(supplied, expected)
+  ) {
+    return undefined;
+  }
   if (
     parsed.data.state.eventCount !== parsed.data.sequence ||
     parsed.data.state.headHash !== parsed.data.headHash ||
@@ -243,6 +278,7 @@ export function parseSnapshot(raw: string): LedgerSnapshot | undefined {
       sequence: parsed.data.sequence,
       headHash: parsed.data.headHash,
       stateHash: parsed.data.stateHash,
+      integrityTag: parsed.data.integrityTag,
       state,
     };
   } catch {

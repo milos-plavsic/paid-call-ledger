@@ -80,7 +80,11 @@ describe("FileLedgerStore durability", () => {
   it("writes an anchored snapshot and falls back when the cache is invalid", async () => {
     const directory = await tempDirectory();
     const ledger = new PaidCallLedger({
-      store: new FileLedgerStore({ directory, snapshotIntervalEvents: 1 }),
+      store: new FileLedgerStore({
+        directory,
+        snapshotIntervalEvents: 1,
+        snapshotIntegrityKey: "snapshot-integrity-key-1",
+      }),
     });
     await ledger.initialize({ ledgerId: "snapshot", currency: "USD" });
     await ledger.configurePolicy({
@@ -113,7 +117,11 @@ describe("FileLedgerStore durability", () => {
     const directory = await tempDirectory();
     let id = 0;
     const ledger = new PaidCallLedger({
-      store: new FileLedgerStore({ directory, snapshotIntervalEvents: 2 }),
+      store: new FileLedgerStore({
+        directory,
+        snapshotIntervalEvents: 2,
+        snapshotIntegrityKey: "snapshot-integrity-key-2",
+      }),
       idFactory: (prefix) => `${prefix}_snapshot_${++id}`,
     });
     await ledger.initialize({ ledgerId: "snapshot", currency: "USD" });
