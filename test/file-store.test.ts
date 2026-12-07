@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { GENESIS_HASH, hashEvent } from "../src/domain/hash.js";
 import type { UnhashedLedgerEvent } from "../src/domain/schema.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
+import { PaidCallLedger } from "../src/ledger.js";
 
 const cleanup: string[] = [];
 const recordedAt = "2026-12-03T10:00:00.000Z";
@@ -76,6 +77,71 @@ async function appendEvents(
 }
 
 describe("FileLedgerStore durability", () => {
+  it("writes an anchored snapshot and falls back when the cache is invalid", async () => {
+    const directory = await tempDirectory();
+    const ledger = new PaidCallLedger({
+      store: new FileLedgerStore({ directory, snapshotIntervalEvents: 1 }),
+    });
+    await ledger.initialize({ ledgerId: "snapshot", currency: "USD" });
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 100,
+      reservationTtlMs: 60_000,
+    });
+
+    const snapshotPath = join(directory, "snapshot.json");
+    const rawSnapshot = await readFile(snapshotPath, "utf8");
+    const snapshot = JSON.parse(rawSnapshot) as {
+      schemaVersion: number;
+      sequence: number;
+      headHash: string;
+    };
+    expect(snapshot).toMatchObject({ schemaVersion: 1, sequence: 2 });
+
+    const tampered = JSON.parse(rawSnapshot) as {
+      state: { policy: { dayCapMicros: number } };
+    };
+    tampered.state.policy.dayCapMicros = 1;
+    await writeFile(snapshotPath, JSON.stringify(tampered), "utf8");
+    expect((await ledger.status()).policy?.dayCapMicros).toBe(100);
+
+    await writeFile(snapshotPath, '{"schemaVersion":1,"sequence":999}', "utf8");
+    expect((await ledger.status()).policy?.dayCapMicros).toBe(100);
+  });
+
+  it("replays only events after a valid snapshot anchor", async () => {
+    const directory = await tempDirectory();
+    let id = 0;
+    const ledger = new PaidCallLedger({
+      store: new FileLedgerStore({ directory, snapshotIntervalEvents: 2 }),
+      idFactory: (prefix) => `${prefix}_snapshot_${++id}`,
+    });
+    await ledger.initialize({ ledgerId: "snapshot", currency: "USD" });
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 100,
+      reservationTtlMs: 60_000,
+    });
+    const reserved = await ledger.reserve({
+      logicalKey: "logical-1",
+      runId: "run-1",
+      estimatedCostMicros: 7,
+      provider: {
+        providerId: "provider",
+        accountScope: "account",
+        lookupKey: "lookup-1",
+      },
+      policy: { mode: "latest" },
+    });
+
+    const snapshot = JSON.parse(
+      await readFile(join(directory, "snapshot.json"), "utf8"),
+    ) as { sequence: number };
+    expect(snapshot.sequence).toBe(2);
+    expect(
+      (await ledger.status()).attempts.get(reserved.attemptId)?.status,
+    ).toBe("RESERVED");
+  });
   it("keeps retrying a transient release failure instead of stranding its lock", async () => {
     const directory = await tempDirectory();
     let releasing = false;

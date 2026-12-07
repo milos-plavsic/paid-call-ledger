@@ -2,7 +2,7 @@
 
 ## Event-sourced JSONL over mutable state plus audit
 
-The log is both the durable source of truth and the audit history. Rebuilding state is slower than reading a mutable projection, but it avoids an atomic consistency problem between two financially meaningful files. A future snapshot is explicitly a disposable cache anchored to a log hash.
+The log is both the durable source of truth and the audit history. Rebuilding state is slower than reading a mutable projection, but it avoids an atomic consistency problem between two financially meaningful files. `snapshot.json` is an explicitly disposable cache anchored to a log hash; it can accelerate state reconstruction without becoming a second financial truth.
 
 ## Checkpoint without two sources of financial truth
 
@@ -62,12 +62,12 @@ Zod is intentionally not shared across package boundaries: the ledger validates 
 
 ## Replay growth
 
-Replay is intentionally simple and auditable for the first release. It starts to matter operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, add periodic snapshots/checkpoints as disposable caches anchored to an event hash, retain the full append-only history, and verify the snapshot by replaying from its anchor. A background compaction/index can accelerate status reads but must never replace the immutable log.
+The file store now persists a schema-versioned snapshot containing derived state, covered sequence, covered hash, and a state digest. Reads validate the complete event/hash chain, verify the snapshot anchor and digest, and apply only the suffix after the snapshot; malformed or mismatched snapshots fall back to full replay. `verify` never trusts the cache. Replay still matters operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, schedule snapshot refreshes in a background maintenance process and add read projections or SQL snapshots, while retaining the full append-only history.
 
 ## What more time would buy
 
 - Property-based/state-machine testing across longer random transition and crash sequences.
-- Performance benchmarks and a validated snapshot cache.
+- Performance benchmarks and background snapshot scheduling.
 - Read-only SQL snapshots and benchmarked snapshot acceleration for very large ledgers.
 - Periodic signed head anchoring and key-rotation guidance.
 - Provider-specific adapters and billing-report importers, kept outside the core package.

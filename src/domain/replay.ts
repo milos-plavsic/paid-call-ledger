@@ -446,8 +446,8 @@ function applyEvent(
   }
 }
 
-export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
-  const state: LedgerState = {
+function emptyState(): LedgerState {
+  return {
     attempts: new Map(),
     attemptIdsByLogicalKey: new Map(),
     logicalKeys: new Map(),
@@ -455,10 +455,15 @@ export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
     eventCount: 0,
     headHash: GENESIS_HASH,
   };
+}
 
-  let expectedPreviousHash = GENESIS_HASH;
-  for (const [index, raw] of input.entries()) {
-    const line = index + 1;
+export function replayEventsFrom(
+  state: LedgerState,
+  input: readonly LedgerEvent[],
+): LedgerState {
+  let expectedPreviousHash = state.headHash;
+  for (const raw of input) {
+    const line = state.eventCount + 1;
     const parsed = ledgerEventSchema.safeParse(raw);
     if (!parsed.success) {
       throw integrityError(
@@ -493,6 +498,10 @@ export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
   }
 
   return state;
+}
+
+export function replayEvents(input: readonly LedgerEvent[]): LedgerState {
+  return replayEventsFrom(emptyState(), input);
 }
 
 export function exposureFor(

@@ -22,6 +22,7 @@ export {
 export {
   exposureFor,
   replayEvents,
+  replayEventsFrom,
   type AttemptState,
   type AttemptStatus,
   type LedgerState,

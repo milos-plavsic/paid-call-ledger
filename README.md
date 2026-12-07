@@ -151,13 +151,14 @@ The ledger directory contains:
 
 - `ledger.jsonl`: authoritative immutable event history.
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
+- `snapshot.json`: disposable derived-state cache anchored to a sequence/hash; it is never authoritative.
 - `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
 - `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
 - `.ledger.lock.reap-*`: immutable internal stale-lock recovery generations and relinquishment records. They are published from synced staging files and may remain after recovery; generations for old lock tokens are ignored by normal operation.
 - `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
-Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. A resumed recovery accepts only the quarantined bytes or a byte prefix of its exact recovery event; changed bytes fail closed. After a crash at any later boundary, the next mutating operation resumes that intent.
+Append order is durable batch intent → log write/sync → temporary checkpoint write/sync → atomic checkpoint rename → intent removal, with directory syncs where supported. A disposable `snapshot.json` cache is then atomically refreshed from the committed state. Recovery accepts only a suffix matching the exact intended batch, then replays the entire batch; it never commits a newline-aligned prefix. An incomplete suffix without an append intent is quarantined, then a durable recovery intent records the exact hash-chained `storage_recovered` event before truncation. A resumed recovery accepts only the quarantined bytes or a byte prefix of its exact recovery event; changed bytes fail closed. After a crash at any later boundary, the next mutating operation resumes that intent.
 
 Here, “durable” means recoverable after an application/worker process crash once the operating system has acknowledged the writes. Power-loss guarantees depend on the filesystem, mount/cache configuration, storage hardware, and platform support for syncing directories. If sudden-power-loss durability is required, provision the ledger directory ahead of use on a tested local journaling filesystem, ensure its parent entry is persisted by deployment, and validate the complete storage stack with fault testing; otherwise use a transactional store with documented durability guarantees.
 
@@ -171,7 +172,7 @@ For stronger tamper evidence, periodically sign and publish the head hash to an 
 
 Each mutation currently replays the log while holding the local lock, so work is O(number of events). There is no honest universal “too many lines” threshold: event size, storage latency, hardware, antivirus behavior, and call rate dominate. Benchmark the actual deployment and watch pre-call lock/replay latency. Sustained p95 latency above the application's reservation budget, or startup scans that affect recovery objectives, is the signal to change storage.
 
-The next local optimization is a snapshot containing derived state, covered sequence, schema version, and covered head hash. It remains a cache: validate its anchor, replay the suffix, and rebuild on mismatch. Multi-host use should instead implement `LedgerStore` with transactional database locking and externally anchored head hashes.
+The file store now uses `snapshot.json` as a disposable cache containing derived state, schema version, covered sequence, covered head hash, and a state digest. Reads still validate the complete log/hash chain, accept the cache only when its state digest and event anchor match, and replay the suffix; malformed, stale, or tampered caches fall back to full replay. `verify` always performs full replay. When logs grow beyond roughly 100k events or hundreds of MB, benchmark snapshot refresh and suffix replay; larger deployments can add background snapshot scheduling or SQL read projections without replacing the immutable log. Multi-host use should instead implement `LedgerStore` with transactional database locking and externally anchored head hashes.
 
 ## Development
 

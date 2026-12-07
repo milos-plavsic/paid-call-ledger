@@ -20,6 +20,7 @@ import {
   withoutHash,
 } from "../domain/hash.js";
 import { replayEvents, type LedgerState } from "../domain/replay.js";
+import { replayEventsFrom } from "../domain/replay.js";
 import {
   ledgerEventSchema,
   type LedgerEvent,
@@ -31,6 +32,11 @@ import type {
   LedgerTransaction,
   VerificationResult,
 } from "./types.js";
+import {
+  parseSnapshot,
+  serializeSnapshot,
+  type LedgerSnapshot,
+} from "./snapshot.js";
 
 const checkpointSchema = z
   .object({
@@ -96,6 +102,8 @@ export interface FileLedgerStoreOptions {
   readonly lockOptions?: FileLedgerLockOptions;
   /** @internal Test-only crash-boundary injection. */
   readonly faultInjector?: (stage: FileStoreFaultStage) => void | Promise<void>;
+  /** Refresh the derived snapshot after this many committed events. */
+  readonly snapshotIntervalEvents?: number;
 }
 
 interface ParsedLog {
@@ -116,6 +124,7 @@ interface InspectionSnapshot {
   readonly checkpoint: Buffer | undefined;
   readonly appendIntent: Buffer | undefined;
   readonly recoveryIntent: Buffer | undefined;
+  readonly snapshot: Buffer | undefined;
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -185,6 +194,17 @@ function sameBuffer(
   return left.equals(right);
 }
 
+function decodeOptionalSnapshot(
+  raw: Buffer | undefined,
+): LedgerSnapshot | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    return parseSnapshot(utf8Decoder.decode(raw));
+  } catch {
+    return undefined;
+  }
+}
+
 function firstDivergentSuffixLine(
   present: Buffer,
   expected: Buffer,
@@ -251,6 +271,7 @@ function checkpointFor(state: LedgerState): Checkpoint {
 function parseCompleteLines(
   buffer: Buffer,
   checkpointSequence: number,
+  cachedSnapshot?: LedgerSnapshot,
 ): ParsedLog {
   const newline = 0x0a;
   const offsets: number[] = [];
@@ -328,7 +349,18 @@ function parseCompleteLines(
     events.push(event);
     expectedPreviousHash = event.hash;
   }
-  const state = replayEvents(events);
+  const snapshotUsable =
+    cachedSnapshot !== undefined &&
+    cachedSnapshot.sequence <= events.length &&
+    (cachedSnapshot.sequence === 0
+      ? cachedSnapshot.headHash === GENESIS_HASH
+      : events[cachedSnapshot.sequence - 1]?.hash === cachedSnapshot.headHash);
+  const state = snapshotUsable
+    ? replayEventsFrom(
+        cachedSnapshot.state,
+        events.slice(cachedSnapshot.sequence),
+      )
+    : replayEvents(events);
   return {
     events,
     state,
@@ -345,11 +377,13 @@ export class FileLedgerStore implements LedgerStore {
   readonly #checkpointPath: string;
   readonly #appendIntentPath: string;
   readonly #recoveryPath: string;
+  readonly #snapshotPath: string;
   readonly #lockPath: string;
   readonly #clock: () => Date;
   readonly #lockOptions: FileLedgerLockOptions;
   readonly #faultInjector:
     ((stage: FileStoreFaultStage) => void | Promise<void>) | undefined;
+  readonly #snapshotIntervalEvents: number;
 
   public constructor(options: FileLedgerStoreOptions) {
     this.#directory = options.directory;
@@ -357,10 +391,17 @@ export class FileLedgerStore implements LedgerStore {
     this.#checkpointPath = join(options.directory, "head.json");
     this.#appendIntentPath = join(options.directory, "append.json");
     this.#recoveryPath = join(options.directory, "recovery.json");
+    this.#snapshotPath = join(options.directory, "snapshot.json");
     this.#lockPath = join(options.directory, ".ledger.lock");
     this.#clock = options.clock ?? (() => new Date());
     this.#lockOptions = options.lockOptions ?? {};
     this.#faultInjector = options.faultInjector;
+    this.#snapshotIntervalEvents = z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .parse(options.snapshotIntervalEvents ?? 256);
   }
 
   async #captureInspectionSnapshot(): Promise<InspectionSnapshot> {
@@ -369,6 +410,7 @@ export class FileLedgerStore implements LedgerStore {
         readOptional(this.#checkpointPath),
         readOptional(this.#appendIntentPath),
         readOptional(this.#recoveryPath),
+        readOptional(this.#snapshotPath),
       ]);
       const log = await readOptional(this.#logPath);
       const lock = await readOptional(this.#lockPath);
@@ -376,6 +418,7 @@ export class FileLedgerStore implements LedgerStore {
         readOptional(this.#checkpointPath),
         readOptional(this.#appendIntentPath),
         readOptional(this.#recoveryPath),
+        readOptional(this.#snapshotPath),
       ]);
       const stable = before.every((value, index) =>
         sameBuffer(value, after[index]),
@@ -397,6 +440,7 @@ export class FileLedgerStore implements LedgerStore {
           checkpoint: after[0],
           appendIntent,
           recoveryIntent,
+          snapshot: after[3],
         };
       }
       await new Promise((resolve) => setTimeout(resolve, 2));
@@ -465,6 +509,44 @@ export class FileLedgerStore implements LedgerStore {
     await renameReplacing(temporary, this.#checkpointPath);
     await syncDirectory(this.#directory);
     if (injectFaults) await this.#faultInjector?.("after_checkpoint_rename");
+  }
+
+  async #writeSnapshot(state: LedgerState): Promise<void> {
+    const temporary = join(
+      this.#directory,
+      `.snapshot.json.tmp-${process.pid}-${randomUUID()}`,
+    );
+    const handle = await open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(serializeSnapshot(state), "utf8");
+      await handle.sync();
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      throw error;
+    } finally {
+      await handle.close();
+    }
+    try {
+      await renameReplacing(temporary, this.#snapshotPath);
+      await syncDirectory(this.#directory);
+    } finally {
+      await unlink(temporary).catch(() => undefined);
+    }
+  }
+
+  async #refreshSnapshot(state: LedgerState): Promise<void> {
+    if (
+      state.eventCount === 0 ||
+      state.eventCount % this.#snapshotIntervalEvents !== 0
+    ) {
+      return;
+    }
+    try {
+      await this.#writeSnapshot(state);
+    } catch {
+      // The snapshot is only a performance cache. The committed log and
+      // checkpoint remain authoritative if cache publication is unavailable.
+    }
   }
 
   async #writeRecoveryIntent(intent: RecoveryIntent): Promise<void> {
@@ -570,6 +652,7 @@ export class FileLedgerStore implements LedgerStore {
         );
       }
       await this.#clearAppendIntent();
+      await this.#refreshSnapshot(parsed.state);
       return;
     }
     if (
@@ -616,6 +699,7 @@ export class FileLedgerStore implements LedgerStore {
     await this.#appendHashed(intent.events, false);
     await this.#writeCheckpoint(intendedCheckpoint, false);
     await this.#clearAppendIntent();
+    await this.#refreshSnapshot(intendedState);
   }
 
   #parseRecoveryIntent(raw: Buffer): RecoveryIntent {
@@ -742,6 +826,7 @@ export class FileLedgerStore implements LedgerStore {
     await this.#appendHashed([intent.recovery]);
     await this.#writeCheckpoint(checkpointFor(intendedState), false);
     await this.#clearRecoveryIntent();
+    await this.#refreshSnapshot(intendedState);
   }
 
   async #ensureGenesis(): Promise<void> {
@@ -896,6 +981,7 @@ export class FileLedgerStore implements LedgerStore {
     await this.#faultInjector?.("after_recovery_append");
     await this.#writeCheckpoint(checkpointFor(recoveredState), true);
     await this.#clearRecoveryIntent();
+    await this.#refreshSnapshot(recoveredState);
     return { events: recoveredEvents, state: recoveredState };
   }
 
@@ -1003,6 +1089,7 @@ export class FileLedgerStore implements LedgerStore {
             await this.#appendHashed(hashed);
             await this.#writeCheckpoint(checkpointFor(candidateState), true);
             await this.#clearAppendIntent();
+            await this.#refreshSnapshot(candidateState);
             loaded.events = candidateEvents;
             loaded.state = candidateState;
             return hashed;
@@ -1088,7 +1175,15 @@ export class FileLedgerStore implements LedgerStore {
     }
     const checkpoint = this.#parseCheckpoint(snapshot.checkpoint);
     const buffer = snapshot.log;
-    const parsed = parseCompleteLines(buffer, checkpoint.sequence);
+    const cachedSnapshot =
+      snapshot.appendIntent === undefined
+        ? decodeOptionalSnapshot(snapshot.snapshot)
+        : undefined;
+    const parsed = parseCompleteLines(
+      buffer,
+      checkpoint.sequence,
+      cachedSnapshot,
+    );
     this.#validateCheckpoint(parsed, checkpoint);
     if (snapshot.appendIntent !== undefined) {
       const intent = this.#parseAppendIntent(snapshot.appendIntent);
