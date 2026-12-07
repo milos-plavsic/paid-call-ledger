@@ -29,25 +29,25 @@
 
 **Files:** Create `src/store/snapshot.ts`; modify `src/domain/replay.ts`; test `test/snapshot.test.ts`.
 
-- [ ] Add strict Zod schemas and encode/decode helpers for all `LedgerState` fields, including bigint amounts as decimal strings and Map entries as arrays.
-- [ ] Add `replayEventsFrom(state, events)` for applying a validated suffix without replaying the prefix.
-- [ ] Test round-trip equality, malformed snapshots, and suffix replay.
+- [x] Add strict Zod schemas and encode/decode helpers for all `LedgerState` fields, including bigint amounts as decimal strings and Map entries as arrays.
+- [x] Add `replayEventsFrom(state, events)` for applying a validated suffix without replaying the prefix.
+- [x] Test round-trip equality, malformed snapshots, and suffix replay.
 
 ### Task 2: File store integration
 
 **Files:** Modify `src/store/file-store.ts`; test `test/file-store.test.ts`.
 
-- [ ] Atomically write `snapshot.json` after checkpoint/intent completion; tolerate absent or invalid cache.
-- [ ] Validate the complete log chain, anchor a snapshot to the matching event hash, and replay only its suffix for normal reads.
-- [ ] Keep `verify` on full replay and preserve existing crash recovery semantics.
-- [ ] Test creation, stale snapshots, tampered snapshots, and crash-boundary behavior.
+- [x] Atomically write `snapshot.json` after checkpoint/intent completion; tolerate absent or invalid cache.
+- [x] Validate the complete log chain, anchor a snapshot to the matching event hash, and replay only its suffix for normal reads.
+- [x] Keep `verify` on full replay and preserve existing crash recovery semantics.
+- [x] Test creation, stale snapshots, tampered snapshots, and crash-boundary behavior.
 
 ### Task 3: Documentation and verification
 
 **Files:** Modify `README.md`, `docs/design-decisions.md`, CI if needed.
 
-- [ ] Replace future-only wording with implemented behavior and explain the cache trust boundary and benchmark threshold.
-- [ ] Run formatting, typecheck, full tests, package dry-run, and both Node CI versions.
+- [x] Replace future-only wording with implemented behavior and explain the cache trust boundary and benchmark threshold.
+- [x] Run formatting, typecheck, full tests, package dry-run, and both Node CI versions.
 
 ### Task 4: Independent review
 
