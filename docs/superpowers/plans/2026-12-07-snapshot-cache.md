@@ -4,7 +4,7 @@
 
 **Goal:** Reduce derived-state replay cost without weakening the append-only log’s integrity guarantees.
 
-**Architecture:** `snapshot.json` is a disposable, atomically replaced cache containing a schema version, covered sequence/hash, and serialized `LedgerState`. The log remains authoritative: every read validates the complete event/hash chain, then applies only the suffix after a valid snapshot; invalid or stale snapshots are ignored. Writes publish the snapshot only after the durable log/checkpoint transaction has committed.
+**Architecture:** `snapshot.json` is a disposable, atomically replaced cache containing a schema version, covered sequence/hash, serialized `LedgerState`, and an HMAC using a secret outside the ledger directory. The log remains authoritative: every read validates the complete event/hash chain, then applies only the suffix after a valid snapshot; invalid, stale, or unauthenticated snapshots are ignored. Writes publish the snapshot only after the durable log/checkpoint transaction has committed.
 
 **Tech Stack:** Node 22+, TypeScript strict ESM, Zod, Vitest, existing FileLedgerStore JSONL/checkpoint/intent protocol.
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - No runtime dependency beyond Zod.
-- Snapshot corruption must never alter financial state or hide log tampering.
+- Snapshot corruption or a missing integrity key must never alter financial state or hide log tampering.
 - Full verification remains able to detect edits, insertion, and deletion by line.
 - SQL storage remains transactional and does not depend on the file snapshot.
 

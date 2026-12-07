@@ -151,7 +151,7 @@ The ledger directory contains:
 
 - `ledger.jsonl`: authoritative immutable event history.
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
-- `snapshot.json`: disposable derived-state cache anchored to a sequence/hash; it is never authoritative.
+- `snapshot.json`: disposable HMAC-protected derived-state cache anchored to a sequence/hash; it is never authoritative. It is used only when `snapshotIntegrityKey` is supplied from outside the ledger directory.
 - `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
 - `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
 - `.ledger.lock.reap-*`: immutable internal stale-lock recovery generations and relinquishment records. They are published from synced staging files and may remain after recovery; generations for old lock tokens are ignored by normal operation.
@@ -172,7 +172,7 @@ For stronger tamper evidence, periodically sign and publish the head hash to an 
 
 Each mutation currently replays the log while holding the local lock, so work is O(number of events). There is no honest universal “too many lines” threshold: event size, storage latency, hardware, antivirus behavior, and call rate dominate. Benchmark the actual deployment and watch pre-call lock/replay latency. Sustained p95 latency above the application's reservation budget, or startup scans that affect recovery objectives, is the signal to change storage.
 
-The file store now uses `snapshot.json` as a disposable cache containing derived state, schema version, covered sequence, covered head hash, and a state digest. Reads still validate the complete log/hash chain, accept the cache only when its state digest and event anchor match, and replay the suffix; malformed, stale, or tampered caches fall back to full replay. `verify` always performs full replay. When logs grow beyond roughly 100k events or hundreds of MB, benchmark snapshot refresh and suffix replay; larger deployments can add background snapshot scheduling or SQL read projections without replacing the immutable log. Multi-host use should instead implement `LedgerStore` with transactional database locking and externally anchored head hashes.
+The file store now uses `snapshot.json` as a disposable cache containing derived state, schema version, covered sequence, covered head hash, a state digest, and an HMAC. Reads still validate the complete log/hash chain, accept the cache only when its HMAC, state digest, and event anchor match, and replay the suffix; malformed, stale, or tampered caches fall back to full replay. Without an out-of-directory `snapshotIntegrityKey`, the cache is ignored. `verify` always performs full replay. When logs grow beyond roughly 100k events or hundreds of MB, benchmark snapshot refresh and suffix replay; larger deployments can add background snapshot scheduling or SQL read projections without replacing the immutable log. Multi-host use should instead implement `LedgerStore` with transactional database locking and externally anchored head hashes.
 
 ## Development
 
