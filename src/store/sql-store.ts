@@ -42,6 +42,8 @@ interface HeadRow {
 
 interface EventRow {
   readonly sequence: number | string;
+  readonly previous_hash: string;
+  readonly event_hash: string;
   readonly event: unknown;
 }
 
@@ -83,7 +85,7 @@ export class SqlLedgerStore implements LedgerStore {
       );
     }
     const eventResult = await client.query<EventRow>(
-      "SELECT sequence, event FROM paid_call_ledger_events WHERE ledger_key = $1 ORDER BY sequence",
+      "SELECT sequence, previous_hash, event_hash, event FROM paid_call_ledger_events WHERE ledger_key = $1 ORDER BY sequence",
       [this.#ledgerKey],
     );
     const events = eventResult.rows.map((row, index) => {
@@ -102,7 +104,12 @@ export class SqlLedgerStore implements LedgerStore {
         }
       }
       const event = ledgerEventSchema.safeParse(rawEvent);
-      if (!event.success || toNumber(row.sequence) !== index + 1) {
+      if (
+        !event.success ||
+        toNumber(row.sequence) !== index + 1 ||
+        row.previous_hash !== event.data.previousHash ||
+        row.event_hash !== event.data.hash
+      ) {
         throw new LedgerError(
           "INTEGRITY_ERROR",
           "SQL ledger event sequence or schema is invalid",
@@ -154,6 +161,24 @@ export class SqlLedgerStore implements LedgerStore {
     operation: (transaction: LedgerTransaction) => Promise<T>,
   ): Promise<T> {
     return this.#database.transaction(async (client) => {
+      const existingEvents = await client.query<EventRow>(
+        "SELECT sequence, previous_hash, event_hash, event FROM paid_call_ledger_events WHERE ledger_key = $1 ORDER BY sequence",
+        [this.#ledgerKey],
+      );
+      const existingHead = await client.query<HeadRow>(
+        "SELECT ledger_key, sequence, head_hash FROM paid_call_ledger_heads WHERE ledger_key = $1",
+        [this.#ledgerKey],
+      );
+      if (
+        existingHead.rows[0] === undefined &&
+        existingEvents.rows.length > 0
+      ) {
+        throw new LedgerError(
+          "INTEGRITY_ERROR",
+          "SQL ledger events exist without their head checkpoint",
+          { line: 1 },
+        );
+      }
       await client.query(
         "INSERT INTO paid_call_ledger_heads (ledger_key, sequence, head_hash) VALUES ($1, 0, $2) ON CONFLICT (ledger_key) DO NOTHING",
         [this.#ledgerKey, GENESIS_HASH],
@@ -217,7 +242,20 @@ export class SqlLedgerStore implements LedgerStore {
             "SELECT ledger_key, sequence, head_hash FROM paid_call_ledger_heads WHERE ledger_key = $1",
             [this.#ledgerKey],
           );
-          if (result.rows[0] === undefined) return replayEvents([]);
+          if (result.rows[0] === undefined) {
+            const events = await client.query<EventRow>(
+              "SELECT sequence, previous_hash, event_hash, event FROM paid_call_ledger_events WHERE ledger_key = $1 ORDER BY sequence",
+              [this.#ledgerKey],
+            );
+            if (events.rows.length > 0) {
+              throw new LedgerError(
+                "INTEGRITY_ERROR",
+                "SQL ledger events exist without their head checkpoint",
+                { line: 1 },
+              );
+            }
+            return replayEvents([]);
+          }
           return (await this.#load(client, attempt < 2 ? false : true)).state;
         });
       } catch (error) {

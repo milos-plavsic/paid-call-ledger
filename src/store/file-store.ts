@@ -387,6 +387,7 @@ export class FileLedgerStore implements LedgerStore {
   readonly #faultInjector:
     ((stage: FileStoreFaultStage) => void | Promise<void>) | undefined;
   readonly #snapshotIntervalEvents: number;
+  #nextSnapshotEventCount: number;
   readonly #snapshotIntegrityKey: Buffer | undefined;
 
   public constructor(options: FileLedgerStoreOptions) {
@@ -406,6 +407,7 @@ export class FileLedgerStore implements LedgerStore {
       .positive()
       .safe()
       .parse(options.snapshotIntervalEvents ?? 256);
+    this.#nextSnapshotEventCount = this.#snapshotIntervalEvents;
     if (options.snapshotIntegrityKey === undefined) {
       this.#snapshotIntegrityKey = undefined;
     } else {
@@ -558,14 +560,13 @@ export class FileLedgerStore implements LedgerStore {
 
   async #refreshSnapshot(state: LedgerState): Promise<void> {
     if (this.#snapshotIntegrityKey === undefined) return;
-    if (
-      state.eventCount === 0 ||
-      state.eventCount % this.#snapshotIntervalEvents !== 0
-    ) {
+    if (state.eventCount < this.#nextSnapshotEventCount) {
       return;
     }
     try {
       await this.#writeSnapshot(state);
+      this.#nextSnapshotEventCount =
+        state.eventCount + this.#snapshotIntervalEvents;
     } catch {
       // The snapshot is only a performance cache. The committed log and
       // checkpoint remain authoritative if cache publication is unavailable.

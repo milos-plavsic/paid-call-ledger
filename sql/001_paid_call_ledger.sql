@@ -8,7 +8,7 @@ create table if not exists paid_call_ledger_heads (
 );
 
 create table if not exists paid_call_ledger_events (
-  ledger_key text not null references paid_call_ledger_heads(ledger_key) on delete cascade,
+  ledger_key text not null constraint paid_call_ledger_events_ledger_key_fkey references paid_call_ledger_heads(ledger_key) on delete restrict,
   sequence bigint not null check (sequence > 0),
   previous_hash char(64) not null,
   event_hash char(64) not null,

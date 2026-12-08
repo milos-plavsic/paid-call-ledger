@@ -28,10 +28,19 @@ class FakeSqlDatabase {
         }
         if (text.startsWith("SELECT ledger_key"))
           return { rows: this.head ? [this.head] : [] } as SqlQueryResult<R>;
-        if (text.startsWith("SELECT sequence, event"))
+        if (text.startsWith("SELECT sequence, previous_hash"))
           return { rows: this.events } as SqlQueryResult<R>;
         if (text.startsWith("INSERT INTO paid_call_ledger_events")) {
-          this.events.push({ sequence: values[1], event: values[4] });
+          const event = JSON.parse(String(values[4])) as {
+            previousHash: string;
+            hash: string;
+          };
+          this.events.push({
+            sequence: values[1],
+            previous_hash: values[2],
+            event_hash: values[3],
+            event,
+          });
           return { rows: [], rowCount: 1 } as SqlQueryResult<R>;
         }
         if (text.startsWith("UPDATE paid_call_ledger_heads")) {
@@ -63,5 +72,25 @@ describe("SqlLedgerStore", () => {
     });
     expect((await restored.status()).policy?.dayCapMicros).toBe(100);
     expect(database.events).toHaveLength(2);
+  });
+
+  it("fails verification when redundant SQL hash columns diverge", async () => {
+    const database = new FakeSqlDatabase();
+    const ledger = new PaidCallLedger({
+      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+    });
+    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    database.events[0]!["event_hash"] = "f".repeat(64);
+    expect(await ledger.verify()).toMatchObject({ ok: false, line: 1 });
+  });
+
+  it("fails closed when events remain without a SQL head", async () => {
+    const database = new FakeSqlDatabase();
+    const ledger = new PaidCallLedger({
+      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+    });
+    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    database.head = undefined;
+    await expect(ledger.status()).rejects.toThrow(/head/i);
   });
 });
