@@ -93,4 +93,38 @@ describe("SqlLedgerStore", () => {
     database.head = undefined;
     await expect(ledger.status()).rejects.toThrow(/head/i);
   });
+
+  it("commits reservation expiry before rejecting a dispatch", async () => {
+    const database = new FakeSqlDatabase();
+    let now = new Date("2026-12-08T10:00:00.000Z");
+    const ledger = new PaidCallLedger({
+      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+      clock: () => now,
+    });
+    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 100,
+      reservationTtlMs: 1_000,
+    });
+    const attempt = await ledger.reserve({
+      logicalKey: "sql-expiry",
+      runId: "run",
+      estimatedCostMicros: 10,
+      provider: {
+        providerId: "sim",
+        accountScope: "test",
+        lookupKey: "sql-expiry",
+      },
+      policy: { mode: "latest" },
+    });
+    now = new Date("2026-12-08T10:00:01.001Z");
+    await expect(
+      ledger.markDispatched({ attemptId: attempt.attemptId }),
+    ).rejects.toMatchObject({ code: "RESERVATION_EXPIRED" });
+    expect(database.events.at(-1)?.["event"]).toMatchObject({
+      type: "reservation_expired",
+      payload: { attemptId: attempt.attemptId },
+    });
+  });
 });
