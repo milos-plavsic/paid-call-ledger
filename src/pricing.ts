@@ -195,7 +195,11 @@ export class ModelPricingTable {
       total += ceilMillionCost(tokens, rate.microsPerMillionTokens);
     };
 
-    add("uncached input", usage.uncachedInputTokens, entry.rates.uncachedInput);
+    add(
+      "uncached input",
+      usage.uncachedInputTokens,
+      entry.rates.uncachedInput,
+    );
     add("output", usage.outputTokens, entry.rates.output);
     if (
       usage.cacheReadTokens !== undefined &&
@@ -204,11 +208,7 @@ export class ModelPricingTable {
       add("cache read", usage.cacheReadTokens, entry.rates.cacheRead);
     }
     for (const [usageType, tokens] of Object.entries(writeUsage)) {
-      add(
-        `cache write ${usageType}`,
-        tokens,
-        writeRates[usageType]!,
-      );
+      add(`cache write ${usageType}`, tokens, writeRates[usageType]!);
     }
 
     if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
