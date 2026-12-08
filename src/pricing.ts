@@ -19,9 +19,8 @@ const rateScheduleSchema = z
     if (
       rates.length === 1 &&
       rates[0]?.upToContextTokens === undefined
-    ) {
+    )
       return;
-    }
     let previous = -1;
     for (const [index, rate] of rates.entries()) {
       if (index === rates.length - 1) {
