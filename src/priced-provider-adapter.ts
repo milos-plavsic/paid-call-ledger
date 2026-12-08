@@ -26,11 +26,10 @@ export interface PricedModelProvider<Request = unknown, Response = unknown> {
   generateText(input: Request): Promise<PricedProviderResponse<Response>>;
 }
 
-export interface ExecutePricedProviderCallInput<Request, Response>
-  extends Omit<
-    ExecutePaidCallInput<Request, PricedProviderResponse<Response>>,
-    "adapter"
-  > {
+export interface ExecutePricedCallInput<Request, Response> extends Omit<
+  ExecutePaidCallInput<Request, PricedProviderResponse<Response>>,
+  "adapter"
+> {
   readonly modelProvider: PricedModelProvider<Request, Response>;
   readonly pricing: ModelPricingTable;
   readonly pricingRevision: string;
@@ -108,7 +107,7 @@ export function createPricedProviderAdapter<Request, Response>(input: {
 }
 
 export async function executePricedProviderCall<Request, Response>(
-  input: ExecutePricedProviderCallInput<Request, Response>,
+  input: ExecutePricedCallInput<Request, Response>,
 ): Promise<PaidCallResult<PricedProviderResponse<Response>>> {
   const {
     modelProvider,
