@@ -58,9 +58,9 @@ class FakeSqlDatabase {
 describe("SqlLedgerStore", () => {
   it("persists and replays the same events through an injected transaction client", async () => {
     const database = new FakeSqlDatabase();
-    const store = new SqlLedgerStore({ ledgerKey: "aide-prod", database });
+    const store = new SqlLedgerStore({ ledgerKey: "production-ledger", database });
     const ledger = new PaidCallLedger({ store });
-    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.initialize({ ledgerId: "test-ledger", currency: "USD" });
     await ledger.configurePolicy({
       runCapMicros: 100,
       dayCapMicros: 100,
@@ -68,7 +68,7 @@ describe("SqlLedgerStore", () => {
     });
 
     const restored = new PaidCallLedger({
-      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+      store: new SqlLedgerStore({ ledgerKey: "production-ledger", database }),
     });
     expect((await restored.status()).policy?.dayCapMicros).toBe(100);
     expect(database.events).toHaveLength(2);
@@ -77,9 +77,9 @@ describe("SqlLedgerStore", () => {
   it("fails verification when redundant SQL hash columns diverge", async () => {
     const database = new FakeSqlDatabase();
     const ledger = new PaidCallLedger({
-      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+      store: new SqlLedgerStore({ ledgerKey: "production-ledger", database }),
     });
-    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.initialize({ ledgerId: "test-ledger", currency: "USD" });
     database.events[0]!["event_hash"] = "f".repeat(64);
     expect(await ledger.verify()).toMatchObject({ ok: false, line: 1 });
   });
@@ -87,9 +87,9 @@ describe("SqlLedgerStore", () => {
   it("fails closed when events remain without a SQL head", async () => {
     const database = new FakeSqlDatabase();
     const ledger = new PaidCallLedger({
-      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+      store: new SqlLedgerStore({ ledgerKey: "production-ledger", database }),
     });
-    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.initialize({ ledgerId: "test-ledger", currency: "USD" });
     database.head = undefined;
     await expect(ledger.status()).rejects.toThrow(/head/i);
   });
@@ -98,10 +98,10 @@ describe("SqlLedgerStore", () => {
     const database = new FakeSqlDatabase();
     let now = new Date("2026-12-08T10:00:00.000Z");
     const ledger = new PaidCallLedger({
-      store: new SqlLedgerStore({ ledgerKey: "aide-prod", database }),
+      store: new SqlLedgerStore({ ledgerKey: "production-ledger", database }),
       clock: () => now,
     });
-    await ledger.initialize({ ledgerId: "aide", currency: "USD" });
+    await ledger.initialize({ ledgerId: "test-ledger", currency: "USD" });
     await ledger.configurePolicy({
       runCapMicros: 100,
       dayCapMicros: 100,
