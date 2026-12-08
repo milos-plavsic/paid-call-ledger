@@ -269,9 +269,9 @@ describe("PaidCallLedger caps and policy", () => {
         policy: { mode: "latest" },
       }),
     ).resolves.toMatchObject({ estimatedCostMicros: 100 });
-    expect((await ledger.status()).attempts.get(first.attemptId)?.status).toBe(
-      "EXPIRED",
-    );
+    expect(
+      (await ledger.status()).attempts.get(first.attemptId)?.status,
+    ).toBe("EXPIRED");
   });
 
   it("persists expiry events even when the next reservation is rejected", async () => {
