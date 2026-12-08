@@ -116,7 +116,7 @@ export async function acquireFileLock(
     for (;;) {
       try {
         await link(staging, canonical);
-        await unlink(staging);
+        await unlink(staging).catch(() => undefined);
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
