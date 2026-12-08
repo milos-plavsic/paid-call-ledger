@@ -387,6 +387,12 @@ export class PaidCallLedger {
   public async reserve(input: ReserveInput): Promise<AttemptState> {
     const parsed = reserveInputSchema.parse(input);
     return this.store.transact(async (transaction) => {
+      const now = this.#clock();
+      const expiryEvents = this.#expiryEvents(transaction.state, now);
+      if (expiryEvents.length > 0) {
+        await transaction.append(expiryEvents);
+      }
+
       const state = transaction.state;
       const policy = currentPolicy(state);
       assertProviderIdentityUnused(state, parsed.provider);
@@ -404,8 +410,6 @@ export class PaidCallLedger {
         );
       }
 
-      const now = this.#clock();
-      const expiryEvents = this.#expiryEvents(state, now);
       const key = state.logicalKeys.get(parsed.logicalKey);
       const activeAttempt = [...state.attempts.values()]
         .filter((attempt) => attempt.logicalKey === parsed.logicalKey)
@@ -490,7 +494,7 @@ export class PaidCallLedger {
       const expiresAt = reservationDeadline(nowMs, policy.reservationTtlMs);
       const reservation: UnhashedLedgerEvent = {
         schemaVersion: 1,
-        sequence: state.eventCount + expiryEvents.length + 1,
+        sequence: state.eventCount + 1,
         eventId: this.#idFactory("evt"),
         type: "call_reserved",
         recordedAt: now.toISOString(),
@@ -506,7 +510,7 @@ export class PaidCallLedger {
           provider: parsed.provider,
         },
       };
-      await transaction.append([...expiryEvents, reservation]);
+      await transaction.append([reservation]);
       const attempt = transaction.state.attempts.get(attemptId);
       if (attempt === undefined) {
         throw new LedgerError(
