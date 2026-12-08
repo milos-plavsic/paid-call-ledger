@@ -63,7 +63,9 @@ describe("acquireFileLock", () => {
     await first.release();
   });
 
-  it("fails closed on a stale lock instead of attempting automatic recovery", async () => {
+  it(
+    "fails closed on a stale lock instead of attempting automatic recovery",
+    async () => {
     const directory = await tempDirectory();
     await writeFile(
       join(directory, ".ledger.lock"),
@@ -74,10 +76,11 @@ describe("acquireFileLock", () => {
       }),
     );
 
-    await expect(acquireFileLock({ directory })).rejects.toMatchObject<
-      Partial<LedgerError>
-    >({ code: "LOCK_STALE" });
-  });
+      await expect(acquireFileLock({ directory })).rejects.toMatchObject<
+        Partial<LedgerError>
+      >({ code: "LOCK_STALE" });
+    },
+  );
 
   it("fails closed when lock metadata is malformed", async () => {
     const directory = await tempDirectory();
@@ -98,7 +101,9 @@ describe("acquireFileLock", () => {
     >;
     await writeFile(path, JSON.stringify({ ...owner, token: "successor" }));
 
-    await expect(lock.release()).rejects.toMatchObject<Partial<LedgerError>>({
+    await expect(lock.release()).rejects.toMatchObject<
+      Partial<LedgerError>
+    >({
       code: "LOCK_CORRUPT",
     });
     expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
