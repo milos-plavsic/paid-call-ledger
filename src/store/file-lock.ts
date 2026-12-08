@@ -120,7 +120,19 @@ export async function acquireFileLock(
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const current = await readOwner(canonical);
+        let current: LockOwner;
+        try {
+          current = await readOwner(canonical);
+        } catch (readError) {
+          if (
+            readError instanceof LedgerError &&
+            (readError.cause as NodeJS.ErrnoException | undefined)?.code ===
+              "ENOENT"
+          ) {
+            continue;
+          }
+          throw readError;
+        }
         if (isProcessAlive(current.pid) === false) {
           throw new LedgerError(
             "LOCK_STALE",
