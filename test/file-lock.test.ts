@@ -1,9 +1,4 @@
-import {
-  mkdir,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -66,19 +61,19 @@ describe("acquireFileLock", () => {
   it(
     "fails closed on a stale lock instead of attempting automatic recovery",
     async () => {
-    const directory = await tempDirectory();
-    await writeFile(
-      join(directory, ".ledger.lock"),
-      JSON.stringify({
-        pid: 424_242,
-        token: "dead-owner",
-        acquiredAtMs: Date.now(),
-      }),
-    );
+      const directory = await tempDirectory();
+      await writeFile(
+        join(directory, ".ledger.lock"),
+        JSON.stringify({
+          pid: 424_242,
+          token: "dead-owner",
+          acquiredAtMs: Date.now(),
+        }),
+      );
 
-      await expect(acquireFileLock({ directory })).rejects.toMatchObject<
-        Partial<LedgerError>
-      >({ code: "LOCK_STALE" });
+      await expect(
+        acquireFileLock({ directory }),
+      ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_STALE" });
     },
   );
 
@@ -86,9 +81,9 @@ describe("acquireFileLock", () => {
     const directory = await tempDirectory();
     await writeFile(join(directory, ".ledger.lock"), "{not-json");
 
-    await expect(acquireFileLock({ directory })).rejects.toMatchObject<
-      Partial<LedgerError>
-    >({ code: "LOCK_CORRUPT" });
+    await expect(
+      acquireFileLock({ directory }),
+    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
   });
 
   it("does not release a lock whose token has changed", async () => {
