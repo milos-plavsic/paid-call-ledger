@@ -73,9 +73,15 @@ Per-key concurrency could improve, but caps still require a global transaction. 
 
 Integer micro-units avoid floating-point comparison errors and keep JSON interoperable. Supporting arbitrary precision or sub-micro pricing can be added later by changing the public amount representation to canonical decimal strings in a new schema version.
 
+### Usage pricing
+
+A pricing revision identifies a provider, model, currency, and schedules for uncached input, output, cache reads, and named cache-write types. Cache writes may define multiple named rates. Each schedule is flat or uses context-length tiers with strictly increasing upper bounds and a final unbounded rate. A tiered schedule requires measured context length.
+
+Usage is strict: `uncachedInputTokens` and `outputTokens` are required; `cacheReadTokens`, named `cacheWriteTokens`, and `contextLengthTokens` are optional. If the provider reports a usage field or cache-write type for which the selected pricing revision has no rate, or if no context tier covers the measured length, pricing fails. The executor records the attempt as `INCONCLUSIVE` rather than settling at zero cost.
+
 ### Policy revisions
 
-Cap policy is durable ledger state with a monotonically increasing revision and `runCapMicros`, `dayCapMicros`, and `reservationTtlMs`. Configuration changes append `policy_configured` events.
+Cap policy is durable ledger state with a monotonically increasing revision and `runCapMicros`, `dayCapMicros`, `reservationTtlMs`, and `dayCapTimezone` (default `UTC`). Configuration changes append `policy_configured` events.
 
 Every reservation chooses one explicit policy mode:
 
@@ -201,13 +207,9 @@ The chain and checkpoint detect accidental corruption and edits limited to the l
 
 ## File locking
 
-The file store prepares a unique synced staging file containing owner metadata (`pid`, random token, acquisition time), then publishes it as the canonical lock using exclusive hard-link creation. Hard-link publication fails if any canonical path already exists, avoiding POSIX rename-over-empty-directory behavior and a crash-created lock with missing identity. Abandoned staging files are harmless and may be cleaned later. Contenders retry with bounded jitter until a configured timeout.
+The reference store writes owner metadata (`pid`, random token, acquisition time) to a unique staging file and publishes it as `.ledger.lock` with exclusive hard-link creation. Contenders wait for a live owner until a configured timeout. A lock whose recorded PID is no longer running is reported as `LOCK_STALE`; the library does not reclaim it automatically. An operator must confirm that no writer remains and remove the stale lock before retrying. Staging files left by a crash before publication are ignored.
 
-A canonical lock is reclaimable only when its age exceeds the stale threshold and the recorded local PID is demonstrably absent. Contenders serialize stale recovery through an immutable chain tied to that canonical token. A reaper generation is first fully written and synced in a unique staging file, then published by an exclusive hard link to a deterministic generation path. Each claim attempt has a fresh token, so an attempt that yielded cannot re-enter its old generation while a successor exists. If a generation's PID dies, contenders race to publish exactly one immutable successor path derived from that generation token. No generation is removed or overwritten while the canonical token can still be observed, eliminating incomplete metadata and remove/recreate ABA races. The winning live generation re-reads canonical ownership before moving it to a unique tombstone, with bounded ownership-revalidated retry for Windows sharing violations. Every failure after claiming a generation but before moving the canonical owner publishes an immutable relinquishment record, allowing one successor without conflating process liveness with operation liveness. Canonical acquisition similarly keeps its staging link through ownership verification and retires its publication on pre-return failure. Acquisition has one monotonic deadline across contention, stale recovery, bounded filesystem retries, and clamped jitter; no new canonical publication starts after it. Malformed ownership or PID-liveness uncertainty fails closed rather than risking concurrent writers.
-
-Canonical retirement retains explicit phase state across retries. After the canonical path is moved, verification and deletion resume from the same token-specific tombstone instead of re-reading the absent canonical path. Failed-publication rollback retries transient sharing violations until its owned canonical path is safely retired; advisory staging cleanup is not awaited before returning a successfully verified lock.
-
-This is a single-host protocol. Network filesystems, containers with unrelated PID namespaces, and multiple machines are unsupported. Every operation releases the lock in `finally`; crashes are handled by stale-lock recovery.
+This is intentionally a small single-host lock for cooperating processes on a local filesystem. It is not suitable for network filesystems, unrelated PID namespaces, or multiple machines. A different environment can implement the `LedgerStore` transaction interface using its own transactional locking.
 
 ## Storage and library interfaces
 
