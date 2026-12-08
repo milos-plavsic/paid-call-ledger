@@ -160,7 +160,8 @@ export class ModelPricingTable {
 
     const usage = parsed.data;
     const writeUsage = usage.cacheWriteTokens ?? {};
-    const writeRates = entry.rates.cacheWrite ?? {};
+    const writeRates: Readonly<Record<string, readonly UsageRate[]>> =
+      entry.rates.cacheWrite ?? {};
     for (const usageType of Object.keys(writeUsage)) {
       if (writeRates[usageType] === undefined) {
         throw new LedgerError(
