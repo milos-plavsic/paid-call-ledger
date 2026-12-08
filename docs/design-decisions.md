@@ -1,74 +1,63 @@
-# Design decisions
+# Design note
 
-## Event-sourced JSONL over mutable state plus audit
+## Scope and boundaries
 
-The log is both the durable source of truth and the audit history. Rebuilding state is slower than reading a mutable projection, but it avoids an atomic consistency problem between two financially meaningful files. `snapshot.json` is an explicitly disposable cache anchored to a log hash; it can accelerate state reconstruction without becoming a second financial truth.
+This package accounts for paid provider calls. It reserves an estimate before dispatch, settles from measured usage, and retains the reservation when the outcome is uncertain. It is host-neutral: provider SDKs, credentials, request identity, worker orchestration, and application-specific adapters belong to the caller.
 
-## Checkpoint without two sources of financial truth
+The public `LedgerStore` interface is the persistence boundary. The ledger owns policy, state transitions, accounting, and event validation; a store owns transaction serialization and durable event storage. `FileLedgerStore` is the single-host reference implementation. Other transactional stores can implement the same interface without changing the domain model.
 
-`head.json` stores only the last acknowledged sequence and hash. The log remains authoritative. Before writing a batch, `append.json` durably records its prior checkpoint and exact hashed events. Recovery accepts only a byte prefix of that intended batch and replays the whole batch, so a crash after one newline cannot commit half of an authorization-plus-reservation transaction. The intent is transient write-ahead metadata, not a second financial projection.
+## Accounting and pricing
 
-For an unrelated partial tail, recovery writes `recovery.json` with the checkpoint anchor and exact recovery event before truncating and appending. A crash between any writes resumes the same intent only when the suffix is still the quarantined byte sequence or an interrupted byte prefix of that recovery event. Changed, shorter, divergent, or unframed data fails closed; read-only operations never repair it.
+Money is represented as non-negative integer micro-units in one configured currency per ledger. Calculations use `bigint` for totals and integer ceiling arithmetic for per-million-token rates.
 
-An append or recovery intent that survives while either `ledger.jsonl` or `head.json` is missing is corruption. Mutation checks for those intents before genesis creation, so it cannot erase crash evidence by silently creating a new empty ledger.
+A pricing revision identifies a provider/model/currency combination and defines rate schedules for:
 
-This detects final-line deletion, which a bare hash chain cannot detect. It does not stop an attacker who can rewrite both files and recompute hashes; external signed anchoring is the stronger deployment option.
+- uncached input tokens;
+- output tokens;
+- cache-read tokens;
+- one or more named cache-write usage types.
 
-## Local lock and its boundary
+Each schedule can be flat or tiered by context length. Tier limits are strictly increasing upper bounds, with a final unbounded rate. A tiered schedule requires measured context length. Usage is validated strictly: unknown usage fields, unconfigured cache-read or cache-write types, missing required counts, or an uncovered context length make pricing fail. The executor records the paid call as `INCONCLUSIVE`; unsupported usage is never silently priced at zero.
 
-Node 22 has no portable built-in advisory file-lock API suitable for this constraint set, and runtime dependencies are limited to Zod. The implementation therefore writes a unique synced owner-metadata staging file and publishes it as the canonical lock with an exclusive hard link. Unlike rename, link creation fails when any canonical path already exists, including an empty path on POSIX. The staging link remains available until post-publication ownership verification finishes. Any failure before the caller receives the lock re-reads ownership with bounded sharing-violation retries and retires the canonical path only when its token still matches; a successor is never unlinked on mismatch. Release uses one shared in-flight promise for concurrent callers, clears a rejected attempt so the owner can retry, and the file store keeps retrying transient sharing violations rather than dropping a live-owned lock.
+Per-run caps and per-day caps are checked in the same store transaction that appends a reservation. The day boundary uses the configured timezone in the current cap policy, defaulting to `UTC`. A policy revision records changes to caps, reservation TTL, or timezone. Existing reservation timestamps are evaluated using the timezone in the current policy.
 
-Owner retirement is phase-aware. Once the canonical path is atomically moved, retry state retains that unique tombstone and resumes verification/removal there; it never restarts by interpreting the now-missing canonical path as corruption. Failed acquisition rollback uses the same identity-fenced phases and keeps retrying transient sharing violations before returning the original publication error. Staging-file cleanup is advisory and runs outside the successful acquisition critical path.
+Reservations count at estimated cost until expiry or resolution. Measured settlements replace the estimate with actual cost, even if this exceeds a cap. Uncertain outcomes continue to count at the reserved amount. Cap enforcement limits accepted estimates; it cannot prevent a provider from charging more than estimated.
 
-Stale reclamation requires age plus demonstrably absent local PID. Reapers serialize through an immutable generation chain tied to the stale canonical token. Each generation is fully written and synced in a unique staging file, then hard-linked into one deterministic exclusive slot; a dead generation can gain one successor but is never removed or overwritten. Each claim attempt uses a fresh random reaper token. Once that generation publishes a relinquishment record, a later outer retry cannot mistake it for its own live claim and re-enter it while a successor exists. The chain remains until after that canonical token is retired, eliminating empty-publication and remove/recreate ABA windows. A directory-sync failure after an immutable generation link is visible does not abort that generation: losing the advisory link on a crash is safe because the stale canonical owner remains. The winning generation revalidates the canonical token and liveness before atomically moving it to a unique tombstone. Windows sharing violations receive bounded, token-revalidated retries. If a reaper aborts before moving the canonical file, it atomically publishes an immutable relinquishment record so a successor generation can proceed even while that process remains alive. Ambiguous metadata fails closed.
+## State and dispatch
 
-Acquisition uses one monotonic deadline across contention, stale recovery, sharing-violation retries, and jitter. Waits are clamped to the remaining budget, and no new publication attempt starts after the deadline. This makes timeout a bound on acquiring the lock; already-started cleanup may still finish afterward to preserve filesystem safety.
+The normal lifecycle is:
 
-This is deliberately single-host. A database transaction/advisory lock is the appropriate replacement for containers with unrelated PID namespaces, network filesystems, or multiple machines.
+```text
+RESERVED -> DISPATCHED -> SETTLED
+    |             |          settled_measured
+    |             |          settled_assumed
+    |             |          not_sent
+    |             v
+    |        INCONCLUSIVE -> SETTLED
+    v
+  EXPIRED
+```
 
-Crash consistency here means worker/application process crashes after the operating system acknowledges writes. It is not a portable sudden-power-loss guarantee: Node cannot portably sync a newly created directory entry in every parent, and Windows may reject directory syncs. Power-loss-sensitive deployments must pre-provision and persist the ledger directory on a validated filesystem/storage stack or use a store with an explicit durability contract.
+The executor appends `DISPATCHED` before invoking the provider. A crash between that event and the network send is therefore treated conservatively as possibly sent. Only an undispatched reservation can expire. A timeout, lost response, or worker exit does not prove that the provider did not charge.
 
-## Conservative dispatch boundary
+A caller supplies a stable `logicalKey` for the business operation. Active, charged, and inconclusive attempts block another dispatch by default. A retry of an inconclusive attempt requires an explicit, recorded acceptance of possible double charging.
 
-The ledger records `DISPATCHED` immediately before invoking the adapter. A crash between those operations may mark a request as possibly sent even when it was not. That false-positive uncertainty is safer than a false “not sent” claim. Reconciliation may later prove `not_sent`.
+## Reconciliation
 
-Automatic provider lookup requires `INCONCLUSIVE`, never merely `DISPATCHED`. The dispatch event records its local owner PID, and a `process_handover` transition fails closed unless that PID is demonstrably absent. The handover can strengthen an existing timeout/transport `INCONCLUSIVE` state after its owner exits. An operator `not_sent` decision after dispatch requires that fenced handover as well; transport evidence observed while the dispatch owner remains live cannot release exposure because the adapter may still send later. Provider adapters must treat a lookup `not_sent` result as an authoritative terminal verdict for that attempt key, not a transient absence observation.
+Evidence and decisions are separate. Provider responses and attempt-specific lookups can support measured settlement. Aggregate usage reports can inform an operator but cannot attribute a charge to one request. Manual decisions record an actor, rationale, evidence references, and one explicit outcome: `settled_measured`, `settled_assumed`, or `not_sent`.
 
-Read-only inspection does not acquire or create a lock. It double-reads the checkpoint and intent generations around the log read, retries an active writer, and accepts only a stable snapshot. Atomic metadata replacement and inspection retry transient Windows sharing violations for a bounded interval. Physical log lines must equal the canonical UTF-8 JSON encoding of their validated event, rejecting duplicate keys and invalid byte sequences before hash acceptance.
+A measured settlement requires measured cost. An assumed settlement charges the reserved amount. A `not_sent` decision releases the reservation only when supported by authoritative evidence and, after dispatch, a completed local process handover. Unknown or incomplete evidence leaves the attempt inconclusive.
 
-## Money and totals
+## Event history and file storage
 
-Inputs use integer micro-units because JSON and provider adapters commonly expose numbers and floating-point currency comparison is unsafe. Each input must be a non-negative safe integer. Totals convert to `bigint` before arithmetic and render as decimal strings in JSON. If sub-micro pricing or larger individual values become necessary, a new schema version should move amounts to canonical decimal strings.
+Every state change is a schema-validated event in an append-only JSONL history. Events are SHA-256 hash-chained. A separate head checkpoint detects ordinary final-line deletion; it is not a second source of financial state. A write-ahead append intent allows an interrupted multi-event append to be replayed as a whole. Partial uncommitted tails are quarantined during a later mutation. Read-only inspection never repairs storage.
 
-## Expiry is an event, not a clock illusion
+The file store uses one simple local lock. It writes owner metadata to a unique staging file and publishes the lock with exclusive hard-link creation. Contenders wait for a live owner or time out. If the recorded PID is no longer running, acquisition fails with `LOCK_STALE`; an operator must confirm that no writer remains and remove the stale lock. Automatic stale-lock reclamation is intentionally omitted to keep this reference implementation small and reviewable.
 
-Only undispatched reservations expire. A deadline makes a reservation eligible, but exposure is released only by a recorded `reservation_expired` event. New reservations materialize due expiries in their locked transaction; dispatch at or after the deadline expires and refuses. Possibly sent calls remain charged until evidence resolves them.
+This lock is for cooperating processes on one host and a local filesystem. It is not a distributed lock and is not suitable for NFS/SMB or unrelated PID namespaces. A different deployment can supply a transactional `LedgerStore`.
 
-## Reconciliation separates evidence from decisions
+The file store's durability claim is limited to application/worker process crashes after the operating system acknowledges writes. It does not promise portable sudden-power-loss durability. A local hash chain is tamper-evident, not proof against an attacker who can rewrite both the log and checkpoint.
 
-An aggregate report may inform an operator but cannot prove one request. Provider responses and lookups can support measured settlement; `not_sent` requires lookup proof or explicit non-aggregate operator evidence. Every resolution records the source, actor, evidence IDs, rationale, and cost. `provider_response` is a separate source because an immediate adapter result is neither late, lookup-derived, nor an operator action.
+## Deliberate limits
 
-Provider call and lookup results cross strict discriminated-union schemas. Lookup evidence records the provider verdict, is bound to one attempt and its unique provider/account/key tuple, and uses a stable content-derived identifier. Automatic terminal reconciliation appends the evidence and resolution in one locked batch, making repeated lookup delivery idempotent.
-
-## Explicit cap revisions
-
-Reservations have no implicit cap-selection default. `exact` refuses when the revision changed while waiting; `latest` explicitly adopts the policy observed inside the lock. This prevents configuration races from silently changing authorization.
-
-## Shared production storage and host-application boundary
-
-The JSONL store remains the auditable reference implementation for a single host. A multi-process host application can use `SqlLedgerStore` to store the same immutable event stream in PostgreSQL and provide its existing transaction callback. `SELECT ... FOR UPDATE` on one ledger head serializes cap checks and appends; the ledger does not create a second pool or add `pg` as a runtime dependency. The migration keeps event payloads in JSONB and retains sequence, previous hash, event hash, and a checkpoint head for verification. The priced-provider adapter requires versioned token pricing and refuses missing usage or currency mismatches as inconclusive.
-
-Zod is intentionally not shared across package boundaries. Host applications should pass plain validated values rather than sharing schema instances across different Zod major versions.
-
-## Replay growth
-
-The file store now persists a schema-versioned snapshot containing derived state, covered sequence, covered hash, a state digest, and an HMAC keyed by a secret outside the ledger directory. Reads validate the complete event/hash chain, verify the HMAC, snapshot anchor, and digest, and apply only the suffix after the snapshot; malformed or mismatched snapshots fall back to full replay. Without the external key, the cache is ignored. `verify` never trusts the cache. Replay still matters operationally when verification/restart latency approaches the service's startup or request budget (as a practical trigger, sustained logs above roughly 100k events or hundreds of MB should be benchmarked). At that point, schedule snapshot refreshes in a background maintenance process and add read projections or SQL snapshots, while retaining the full append-only history.
-
-## What more time would buy
-
-- Property-based/state-machine testing across longer random transition and crash sequences.
-- Performance benchmarks and background snapshot scheduling.
-- Read-only SQL snapshots and benchmarked snapshot acceleration for very large ledgers.
-- Periodic signed head anchoring and key-rotation guidance.
-- Provider-specific adapters and billing-report importers, kept outside the core package.
-- Broader filesystem fault injection on Linux and Windows CI hosts.
+The package does not provide exactly-once execution at an external provider, provider credentials, application-specific business identity, invoice reconciliation, currency conversion, or a distributed coordination protocol. Those concerns remain outside the library boundary. The design prioritizes understandable accounting behavior and a small persistence contract over additional edge-case machinery.
