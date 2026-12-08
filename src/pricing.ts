@@ -177,8 +177,7 @@ export class ModelPricingTable {
       rates: readonly UsageRate[],
     ) => {
       const rate = rateForContext(rates, usage.contextLengthTokens, usageType);
-      totalNumerator +=
-        BigInt(tokens) * BigInt(rate.microsPerMillionTokens);
+      totalNumerator += BigInt(tokens) * BigInt(rate.microsPerMillionTokens);
     };
 
     add("uncached input", usage.uncachedInputTokens, entry.rates.uncachedInput);
