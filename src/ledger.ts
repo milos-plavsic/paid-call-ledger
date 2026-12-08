@@ -282,10 +282,7 @@ function effectiveExposure(
   let total = 0n;
   for (const attempt of state.attempts.values()) {
     if (isExpiryDue(attempt, nowMs)) continue;
-    if (
-      filter.runId !== undefined &&
-      attempt.runId !== filter.runId
-    ) {
+    if (filter.runId !== undefined && attempt.runId !== filter.runId) {
       continue;
     }
     if (
