@@ -20,14 +20,17 @@ export const providerIdentitySchema = z
 
 export type ProviderIdentity = z.infer<typeof providerIdentitySchema>;
 
-const timeZoneSchema = z.string().min(1).refine((timeZone) => {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone });
-    return true;
-  } catch {
-    return false;
-  }
-});
+const timeZoneSchema = z
+  .string()
+  .min(1)
+  .refine((timeZone) => {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone });
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
 export const policySchema = z
   .object({
