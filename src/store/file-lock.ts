@@ -89,7 +89,10 @@ export async function acquireFileLock(
     timeoutMs <= 0 ||
     retryMs < 1
   ) {
-    throw new LedgerError("VALIDATION_ERROR", "Invalid file-lock timing options");
+    throw new LedgerError(
+      "VALIDATION_ERROR",
+      "Invalid file-lock timing options",
+    );
   }
 
   const directory = options.directory;
@@ -119,7 +122,9 @@ export async function acquireFileLock(
         await unlink(staging).catch(() => undefined);
         break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          throw error;
+        }
         let current: LockOwner;
         try {
           current = await readOwner(canonical);
