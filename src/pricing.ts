@@ -162,7 +162,7 @@ export class ModelPricingTable {
         );
       }
     }
-    if ((usage.cacheReadTokens ?? 0) > 0 && entry.rates.cacheRead === undefined) {
+    if (usage.cacheReadTokens !== undefined && entry.rates.cacheRead === undefined) {
       throw new LedgerError(
         "VALIDATION_ERROR",
         "provider reported cache reads without a configured rate",
