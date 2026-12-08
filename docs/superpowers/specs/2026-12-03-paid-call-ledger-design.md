@@ -77,7 +77,7 @@ Integer micro-units avoid floating-point comparison errors and keep JSON interop
 
 A pricing revision identifies a provider, model, currency, and schedules for uncached input, output, cache reads, and named cache-write types. Cache writes may define multiple named rates. Each schedule is flat or uses context-length tiers with strictly increasing upper bounds and a final unbounded rate. A tiered schedule requires measured context length.
 
-Usage is strict: `uncachedInputTokens` and `outputTokens` are required; `cacheReadTokens`, named `cacheWriteTokens`, and `contextLengthTokens` are optional. If the provider reports a usage field or cache-write type for which the selected pricing revision has no rate, or if no context tier covers the measured length, pricing fails. The executor records the attempt as `INCONCLUSIVE` rather than settling at zero cost.
+Usage is strict: `uncachedInputTokens` and `outputTokens` are required; `cacheReadTokens`, named `cacheWriteTokens`, and `contextLengthTokens` are optional. Exact per-million-token charges across all reported usage types are summed before rounding up once to the next micro-unit for the complete call. If the provider reports a usage field or cache-write type for which the selected pricing revision has no rate, or if no context tier covers the measured length, pricing fails. The executor records the attempt as `INCONCLUSIVE` rather than settling at zero cost.
 
 ### Policy revisions
 
