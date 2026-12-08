@@ -274,6 +274,45 @@ describe("PaidCallLedger caps and policy", () => {
     );
   });
 
+  it("persists expiry events even when the next reservation is rejected", async () => {
+    const expired = await ledger.reserve({
+      logicalKey: "logical-expired",
+      runId: "run-expired",
+      estimatedCostMicros: 50,
+      provider: provider("lookup-expired"),
+      policy: { mode: "latest" },
+    });
+
+    now = new Date("2026-12-03T10:00:30.000Z");
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 150,
+      reservationTtlMs: 60 * 60_000,
+    });
+    await ledger.reserve({
+      logicalKey: "logical-active",
+      runId: "run-active",
+      estimatedCostMicros: 100,
+      provider: provider("lookup-active"),
+      policy: { mode: "latest" },
+    });
+
+    now = new Date("2026-12-03T10:01:00.001Z");
+    await expect(
+      ledger.reserve({
+        logicalKey: "logical-rejected",
+        runId: "run-rejected",
+        estimatedCostMicros: 60,
+        provider: provider("lookup-rejected"),
+        policy: { mode: "latest" },
+      }),
+    ).rejects.toMatchObject({ code: "CAP_EXCEEDED" });
+
+    expect((await ledger.status()).attempts.get(expired.attemptId)?.status).toBe(
+      "EXPIRED",
+    );
+  });
+
   it("never expires an inconclusive attempt", async () => {
     const reserved = await ledger.reserve({
       logicalKey: "logical-1",
