@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { executePricedProviderCall } from "../src/priced-provider-adapter.js";
 import { PaidCallLedger } from "../src/ledger.js";
+import { executePricedProviderCall } from "../src/priced-provider-adapter.js";
 import { ModelPricingTable } from "../src/pricing.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
-import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 const cleanup: string[] = [];
 
@@ -29,77 +29,84 @@ async function createLedger() {
   return ledger;
 }
 
-describe("priced provider adapter", () => {
-  it("settles measured token usage", async () => {
-    const ledger = await createLedger();
-    const result = await executePricedProviderCall({
-      ledger,
-      modelProvider: {
-        generateText: async () => ({
-          text: "ok",
-          model: "gpt-5.6",
-          usage: { inputTokens: 3, outputTokens: 2 },
-        }),
-      },
-      pricing: new ModelPricingTable([
-        {
-          providerId: "openai",
-          model: "gpt-5.6",
-          revision: "r1",
-          currency: "USD",
-          inputMicrosPerMillionTokens: 1_000_000,
-          outputMicrosPerMillionTokens: 2_000_000,
-        },
-      ]),
-      pricingRevision: "r1",
+const pricing = () =>
+  new ModelPricingTable([
+    {
       providerId: "openai",
-      accountScope: "provider-account",
+      model: "gpt-5.6",
+      revision: "r1",
       currency: "USD",
-      logicalKey: "conversation:1",
-      runId: "run-1",
-      request: { messages: [{ role: "user", content: "hello" }] },
-      estimatedCostMicros: 10,
-      policy: { mode: "latest" },
-      timeoutMs: 100,
-    });
+      rates: {
+        uncachedInput: [{ microsPerMillionTokens: 1_000_000 }],
+        output: [{ microsPerMillionTokens: 2_000_000 }],
+      },
+    },
+  ]);
+
+const request = {
+  ledger: undefined as never,
+  modelProvider: {
+    generateText: async () => ({
+      text: "ok",
+      model: "gpt-5.6",
+      usage: { uncachedInputTokens: 3, outputTokens: 2 },
+    }),
+  },
+  pricing: pricing(),
+  pricingRevision: "r1",
+  providerId: "openai",
+  accountScope: "provider-account",
+  currency: "USD",
+  logicalKey: "conversation:1",
+  runId: "run-1",
+  request: { messages: [{ role: "user", content: "hello" }] },
+  estimatedCostMicros: 10,
+  policy: { mode: "latest" as const },
+  timeoutMs: 100,
+};
+
+describe("priced provider adapter", () => {
+  it("settles measured usage across the configured dimensions", async () => {
+    const ledger = await createLedger();
+    const result = await executePricedProviderCall({ ...request, ledger });
 
     expect(result.status).toBe("settled");
     expect(
       (await ledger.status()).attempts.get(result.attemptId),
-    ).toMatchObject({
-      effectiveCostMicros: 7n,
-    });
+    ).toMatchObject({ effectiveCostMicros: 7n });
   });
 
-  it("keeps a response with missing usage inconclusive", async () => {
+  it("keeps missing usage inconclusive", async () => {
     const ledger = await createLedger();
     const result = await executePricedProviderCall({
+      ...request,
       ledger,
+      logicalKey: "conversation:missing-usage",
       modelProvider: {
         generateText: async () => ({ text: "ok", model: "gpt-5.6" }),
       },
-      pricing: new ModelPricingTable([
-        {
-          providerId: "openai",
-          model: "gpt-5.6",
-          revision: "r1",
-          currency: "USD",
-          inputMicrosPerMillionTokens: 1_000_000,
-          outputMicrosPerMillionTokens: 2_000_000,
-        },
-      ]),
-      pricingRevision: "r1",
-      providerId: "openai",
-      accountScope: "provider-account",
-      currency: "USD",
-      logicalKey: "conversation:missing-usage",
-      runId: "run-1",
-      request: { messages: [] },
-      estimatedCostMicros: 10,
-      policy: { mode: "latest" },
-      timeoutMs: 100,
     });
+    expect(result.status).toBe("inconclusive");
+  });
 
+  it("keeps an unknown usage dimension inconclusive", async () => {
+    const ledger = await createLedger();
+    const result = await executePricedProviderCall({
+      ...request,
+      ledger,
+      logicalKey: "conversation:unknown-usage",
+      modelProvider: {
+        generateText: async () => ({
+          text: "ok",
+          model: "gpt-5.6",
+          usage: {
+            uncachedInputTokens: 3,
+            outputTokens: 2,
+            audioTokens: 50,
+          } as never,
+        }),
+      },
+    });
     expect(result.status).toBe("inconclusive");
   });
 });
