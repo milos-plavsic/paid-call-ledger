@@ -122,9 +122,7 @@ export async function acquireFileLock(
         await unlink(staging).catch(() => undefined);
         break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-          throw error;
-        }
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
         let current: LockOwner;
         try {
           current = await readOwner(canonical);
@@ -152,7 +150,9 @@ export async function acquireFileLock(
             { directory, ownerPid: current.pid },
           );
         }
-        await delay(Math.min(retryMs, Math.max(1, deadline - performance.now())));
+        await delay(
+          Math.min(retryMs, Math.max(1, deadline - performance.now())),
+        );
       }
     }
   } catch (error) {
