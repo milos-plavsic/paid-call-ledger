@@ -13,7 +13,6 @@ import {
   LookupSimulatedProvider,
   NoLookupSimulatedProvider,
 } from "../src/simulator.js";
-import { acquireFileLock } from "../src/store/file-lock.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
 
 const cleanup: string[] = [];
