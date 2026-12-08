@@ -23,7 +23,7 @@ The first target is a single host using local files. The design favors correctne
 - Exactly-once execution at the provider. The ledger provides at-most-one dispatch by default for a logical key; an operator may explicitly accept possible duplicate charging.
 - Proving whether a provider charged an unobservable request when it offers no request lookup.
 - Cryptographic authenticity against an attacker who can rewrite both the log and checkpoint.
-- Real provider integrations, currency conversion, invoices, billing-report ingestion pipelines, or a database implementation.
+- Provider SDKs, credentials, application-specific adapters, currency conversion, invoices, and billing-report ingestion pipelines.
 - High-volume optimization, compaction, multi-host consensus, or remote durability.
 
 ## Anti-goals
@@ -157,7 +157,7 @@ Under the storage lock, replay derives all attempts and computes:
 - Per-run exposure: sum of the effective costs of non-expired attempts for `runId`.
 - Per-day exposure: sum for attempts whose reservation timestamp falls on the target calendar day in the policy timezone.
 
-The candidate reservation fits only when both current exposure plus `estimatedCostMicros` are less than or equal to their caps. Because replay, checks, and append happen under one cross-process lock, two callers cannot both consume the same remaining allowance.
+The candidate reservation fits only when both current exposure plus `estimatedCostMicros` are less than or equal to their caps. Because replay, checks, and append happen under one local cross-process lock or one transactional store operation, two callers cannot both consume the same remaining allowance.
 
 Settlement can exceed a cap because actual provider usage may exceed the estimate. Settlement is never rejected: the ledger records the truth and reports an over-cap condition in status. Future reservations remain blocked until their relevant exposure allows them. This is a guarantee about pre-call authorization, not a guarantee that providers cannot overrun estimates.
 
