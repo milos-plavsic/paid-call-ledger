@@ -464,7 +464,7 @@ export class PaidCallLedger {
       if (dayExposure + estimate > BigInt(policy.dayCapMicros)) {
         throw new LedgerError(
           "CAP_EXCEEDED",
-          "The UTC-day cap would be exceeded",
+          "The configured day cap would be exceeded",
           {
             dimension: "day",
             day,
@@ -1177,7 +1177,7 @@ export class PaidCallLedger {
       if (dayExposure + estimate > BigInt(policy.dayCapMicros)) {
         throw new LedgerError(
           "CAP_EXCEEDED",
-          "The UTC-day cap would be exceeded",
+          "The configured day cap would be exceeded",
           {
             dimension: "day",
           },
