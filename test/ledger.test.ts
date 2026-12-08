@@ -393,7 +393,6 @@ describe("PaidCallLedger caps and policy", () => {
       policy: { mode: "latest" },
     });
     now = new Date("2026-12-03T10:01:00.001Z");
-    await ledger.expire();
 
     const second = await ledger.reserve({
       logicalKey: "logical-safe",
@@ -404,6 +403,9 @@ describe("PaidCallLedger caps and policy", () => {
     });
     expect(first.attemptNumber).toBe(1);
     expect(second.attemptNumber).toBe(2);
+    expect((await ledger.status()).attempts.get(first.attemptId)?.status).toBe(
+      "EXPIRED",
+    );
   });
 
   it("serializes bigint totals to decimal strings for JSON status", async () => {
