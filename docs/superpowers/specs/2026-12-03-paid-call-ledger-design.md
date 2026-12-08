@@ -8,7 +8,7 @@ The first target is a single host using local files. The design favors correctne
 
 ## Goals
 
-- Atomically enforce per-run and per-UTC-day caps across worker processes.
+- Atomically enforce per-run and per-day caps across cooperating local processes, with a configurable timezone (UTC by default).
 - Make the idempotency key identify one logical call across restarts and worker handovers.
 - Represent an uncertain provider charge as `INCONCLUSIVE`, never as failure or permission to retry.
 - Support automatic provider lookup when available and evidence-backed manual reconciliation when it is not.
@@ -69,7 +69,7 @@ Per-key concurrency could improve, but caps still require a global transaction. 
 - A reservation durably binds the attempt to a caller-supplied `providerId`, non-secret `accountScope`, and attempt-specific `lookupKey` before dispatch. The high-level executor obtains these from the selected adapter; the lookup key is not assumed to be the provider's response ID.
 - All costs are non-negative integer micro-units (`costMicros`) within JavaScript's safe-integer range. The library is currency-neutral; a ledger configuration records one currency code and all estimates, caps, and measurements use that currency.
 - Accounting converts individual amounts to `bigint` before addition and comparison, so many valid events cannot overflow a total. JSON status/CLI totals are canonical base-10 strings; typed library summaries expose `bigint` totals.
-- Day caps use UTC calendar days, derived from an injected clock for deterministic tests.
+- Day caps use calendar days in the configured policy timezone, default `UTC`, derived from an injected clock for deterministic tests.
 
 Integer micro-units avoid floating-point comparison errors and keep JSON interoperable. Supporting arbitrary precision or sub-micro pricing can be added later by changing the public amount representation to canonical decimal strings in a new schema version.
 
@@ -149,7 +149,7 @@ Resolution events record `outcome`, `decidedBy` (`provider_response`, `late_resp
 Under the storage lock, replay derives all attempts and computes:
 
 - Per-run exposure: sum of the effective costs of non-expired attempts for `runId`.
-- Per-day exposure: sum for attempts whose reservation timestamp falls on the target UTC day.
+- Per-day exposure: sum for attempts whose reservation timestamp falls on the target calendar day in the policy timezone.
 
 The candidate reservation fits only when both current exposure plus `estimatedCostMicros` are less than or equal to their caps. Because replay, checks, and append happen under one cross-process lock, two callers cannot both consume the same remaining allowance.
 
@@ -223,7 +223,7 @@ The executor appends `INCONCLUSIVE` when it observes a timeout or ambiguous tran
 
 The ESM CLI provides:
 
-- `status`: validated JSON summary by policy revision, UTC day, run, state, and over-cap warnings.
+- `status`: validated JSON summary by policy revision, configured day, run, state, and over-cap warnings.
 - `verify`: read-only full-chain and checkpoint verification; nonzero exit and physical line on failure.
 - `reconcile`: manual evidence-backed resolution arguments. Automatic provider lookup remains in the library because adapters and credentials are application-owned.
 - `expire`: append expiry events for eligible `RESERVED` attempts and report what changed.
@@ -248,7 +248,7 @@ Required acceptance tests:
 5. A child process killed after reserve and before settle leaves durable state that another process reconciles, with lookup and no-lookup variants.
 6. A cap revision changed while a reservation waits on the lock is applied only in `latest` mode and refused in `exact` mode.
 
-Additional tests cover expiry eligibility, inconclusive non-expiry, settlement over cap, conflicting double settlement, stale lock recovery, crash windows around checkpoint replacement, partial-tail recovery, invalid/unknown event schemas, UTC day boundaries, unsafe monetary values, evidence validation/redaction, and CLI exit behavior.
+Additional tests cover expiry eligibility, inconclusive non-expiry, settlement over cap, conflicting double settlement, stale-lock refusal and manual cleanup, crash windows around checkpoint replacement, partial-tail recovery, invalid/unknown event schemas, timezone day boundaries, usage-type/context-tier pricing, unknown usage rejection, unsafe monetary values, evidence validation/redaction, and CLI exit behavior.
 
 ## Reliability, security, privacy, and observability
 
