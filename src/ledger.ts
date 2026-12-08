@@ -29,14 +29,18 @@ const policyInputSchema = z
     runCapMicros: moneyMicrosSchema,
     dayCapMicros: moneyMicrosSchema,
     reservationTtlMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    dayCapTimezone: z.string().min(1).refine((timeZone) => {
-      try {
-        new Intl.DateTimeFormat("en-US", { timeZone });
-        return true;
-      } catch {
-        return false;
-      }
-    }).optional(),
+    dayCapTimezone: z
+      .string()
+      .min(1)
+      .refine((timeZone) => {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone });
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .optional(),
   })
   .strict();
 const policySelectionSchema = z.discriminatedUnion("mode", [
@@ -268,16 +272,28 @@ function calendarDay(date: Date, timeZone: string): string {
 
 function effectiveExposure(
   state: LedgerState,
-  filter: { readonly runId?: string; readonly day?: string; readonly timeZone?: string },
+  filter: {
+    readonly runId?: string;
+    readonly day?: string;
+    readonly timeZone?: string;
+  },
   nowMs: number,
 ): bigint {
   let total = 0n;
   for (const attempt of state.attempts.values()) {
     if (isExpiryDue(attempt, nowMs)) continue;
-    if (filter.runId !== undefined && attempt.runId !== filter.runId) continue;
+    if (
+      filter.runId !== undefined &&
+      attempt.runId !== filter.runId
+    ) {
+      continue;
+    }
     if (
       filter.day !== undefined &&
-      calendarDay(new Date(attempt.reservedAt), filter.timeZone ?? "UTC") !== filter.day
+      calendarDay(
+        new Date(attempt.reservedAt),
+        filter.timeZone ?? "UTC",
+      ) !== filter.day
     ) {
       continue;
     }
