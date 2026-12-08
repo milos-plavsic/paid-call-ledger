@@ -80,11 +80,6 @@ export interface CalculateCostInput {
   readonly usage: TokenUsage;
 }
 
-function ceilMillionCost(tokens: number, microsPerMillion: number): bigint {
-  const numerator = BigInt(tokens) * BigInt(microsPerMillion);
-  return (numerator + 999_999n) / 1_000_000n;
-}
-
 function rateForContext(
   rates: readonly UsageRate[],
   contextLengthTokens: number | undefined,
@@ -173,14 +168,17 @@ export class ModelPricingTable {
       );
     }
 
-    let total = 0n;
+    // Sum exact per-category charges before rounding once for the call.
+    // All rates share the same per-million-token denominator.
+    let totalNumerator = 0n;
     const add = (
       usageType: string,
       tokens: number,
       rates: readonly UsageRate[],
     ) => {
       const rate = rateForContext(rates, usage.contextLengthTokens, usageType);
-      total += ceilMillionCost(tokens, rate.microsPerMillionTokens);
+      totalNumerator +=
+        BigInt(tokens) * BigInt(rate.microsPerMillionTokens);
     };
 
     add("uncached input", usage.uncachedInputTokens, entry.rates.uncachedInput);
@@ -195,6 +193,7 @@ export class ModelPricingTable {
       add(`cache write ${usageType}`, tokens, writeRates[usageType]!);
     }
 
+    const total = (totalNumerator + 999_999n) / 1_000_000n;
     if (total > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new LedgerError(
         "VALIDATION_ERROR",
