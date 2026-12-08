@@ -21,9 +21,9 @@ async function tempDirectory(): Promise<string> {
 
 afterEach(async () => {
   await Promise.all(
-    cleanup.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    cleanup
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
 
@@ -60,34 +60,31 @@ describe("acquireFileLock", () => {
     await first.release();
   });
 
-  it(
-    "fails closed on a stale lock instead of attempting automatic recovery",
-    async () => {
-      const directory = await tempDirectory();
-      await writeFile(
-        join(directory, ".ledger.lock"),
-        JSON.stringify({
-          pid: 424_242,
-          token: "dead-owner",
-          acquiredAtMs: Date.now(),
-        }),
-      );
+  it("fails closed on a stale lock instead of attempting automatic recovery", async () => {
+    const directory = await tempDirectory();
+    await writeFile(
+      join(directory, ".ledger.lock"),
+      JSON.stringify({
+        pid: 424_242,
+        token: "dead-owner",
+        acquiredAtMs: Date.now(),
+      }),
+    );
 
-      await expect(
-        acquireFileLock({ directory }),
-      ).rejects.toMatchObject<Partial<LedgerError>>({
-        code: "LOCK_STALE",
-      });
-    },
-  );
+    await expect(acquireFileLock({ directory })).rejects.toMatchObject<
+      Partial<LedgerError>
+    >({
+      code: "LOCK_STALE",
+    });
+  });
 
   it("fails closed when lock metadata is malformed", async () => {
     const directory = await tempDirectory();
     await writeFile(join(directory, ".ledger.lock"), "{not-json");
 
-    await expect(
-      acquireFileLock({ directory }),
-    ).rejects.toMatchObject<Partial<LedgerError>>({
+    await expect(acquireFileLock({ directory })).rejects.toMatchObject<
+      Partial<LedgerError>
+    >({
       code: "LOCK_CORRUPT",
     });
   });
@@ -102,9 +99,7 @@ describe("acquireFileLock", () => {
     >;
     await writeFile(path, JSON.stringify({ ...owner, token: "successor" }));
 
-    await expect(lock.release()).rejects.toMatchObject<
-      Partial<LedgerError>
-    >({
+    await expect(lock.release()).rejects.toMatchObject<Partial<LedgerError>>({
       code: "LOCK_CORRUPT",
     });
     expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
