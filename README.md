@@ -47,7 +47,7 @@ The repository is currently the source of truth; publishing to npm is not part o
 
 `LedgerStore` is the persistence boundary. `FileLedgerStore` is the local single-host implementation; `SqlLedgerStore` is an optional PostgreSQL implementation that accepts a transaction callback. Other storage systems can implement the same interface. Store-specific connection management remains outside the domain layer.
 
-The priced-provider boundary is `executePricedProviderCall`: a versioned `ModelPricingTable` prices uncached input, output, cache reads, and named cache-write usage types. Each usage type can define rates by context-length tier. Usage dimensions not covered by the selected table, missing required usage, and unknown pricing remain `INCONCLUSIVE`; they are never treated as zero-cost success.
+The priced-provider boundary is `executePricedProviderCall`: a versioned `ModelPricingTable` prices uncached input, output, cache reads, and named cache-write usage types. Each usage type can define rates by context-length tier. Exact per-million-token charges across all reported usage types are summed first and rounded up once to the next micro-unit for the complete call. Usage dimensions not covered by the selected table, missing required usage, and unknown pricing remain `INCONCLUSIVE`; they are never treated as zero-cost success.
 
 ## Quick start
 
