@@ -85,15 +85,7 @@ export type FileStoreFaultStage =
 
 export interface FileLedgerLockOptions {
   readonly timeoutMs?: number;
-  readonly staleMs?: number;
-  readonly retryMinMs?: number;
-  readonly retryMaxMs?: number;
-  /** @internal Test hook for deterministic contention scheduling. */
-  readonly contentionWait?: (suggestedDelayMs: number) => Promise<void>;
-  /** @internal Test hook for staging cleanup faults. */
-  readonly stagingCleanup?: (path: string) => Promise<void>;
-  /** @internal Test hook for ownership-read faults. */
-  readonly ownerReadFault?: () => void | Promise<void>;
+  readonly retryMs?: number;
 }
 
 export interface FileLedgerStoreOptions {
