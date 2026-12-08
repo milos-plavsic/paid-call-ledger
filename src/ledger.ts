@@ -285,10 +285,8 @@ function effectiveExposure(
     if (filter.runId !== undefined && attempt.runId !== filter.runId) continue;
     if (
       filter.day !== undefined &&
-      calendarDay(
-        new Date(attempt.reservedAt),
-        filter.timeZone ?? "UTC",
-      ) !== filter.day
+      calendarDay(new Date(attempt.reservedAt), filter.timeZone ?? "UTC") !==
+        filter.day
     ) {
       continue;
     }
