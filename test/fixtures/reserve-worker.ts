@@ -19,7 +19,7 @@ if (directory === undefined || gate === undefined || suffix === undefined) {
   const ledger = new PaidCallLedger({
     store: new FileLedgerStore({
       directory,
-      lockOptions: { timeoutMs: 5_000, retryMinMs: 1, retryMaxMs: 3 },
+      lockOptions: { timeoutMs: 5_000, retryMs: 1 },
     }),
   });
   try {

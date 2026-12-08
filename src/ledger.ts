@@ -29,6 +29,18 @@ const policyInputSchema = z
     runCapMicros: moneyMicrosSchema,
     dayCapMicros: moneyMicrosSchema,
     reservationTtlMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    dayCapTimezone: z
+      .string()
+      .min(1)
+      .refine((timeZone) => {
+        try {
+          new Intl.DateTimeFormat("en-US", { timeZone });
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .optional(),
   })
   .strict();
 const policySelectionSchema = z.discriminatedUnion("mode", [
@@ -145,7 +157,8 @@ export interface PaidCallLedgerOptions {
 }
 
 export interface LedgerStatus extends LedgerState {
-  readonly currentUtcDay: string;
+  readonly currentDay: string;
+  readonly currentDayTimezone: string;
   readonly currentDayExposureMicros: bigint;
   readonly runExposureMicros: ReadonlyMap<string, bigint>;
   readonly expiryEligibleAttemptIds: readonly string[];
@@ -158,7 +171,8 @@ export interface JsonLedgerStatus {
   readonly policy?: Policy;
   readonly eventCount: number;
   readonly headHash: string;
-  readonly currentUtcDay: string;
+  readonly currentDay: string;
+  readonly currentDayTimezone: string;
   readonly currentDayExposureMicros: string;
   readonly runExposureMicros: Readonly<Record<string, string>>;
   readonly expiryEligibleAttemptIds: readonly string[];
@@ -244,9 +258,25 @@ function assertProviderIdentityUnused(
   }
 }
 
+function calendarDay(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
 function effectiveExposure(
   state: LedgerState,
-  filter: { readonly runId?: string; readonly utcDay?: string },
+  filter: {
+    readonly runId?: string;
+    readonly day?: string;
+    readonly timeZone?: string;
+  },
   nowMs: number,
 ): bigint {
   let total = 0n;
@@ -254,8 +284,9 @@ function effectiveExposure(
     if (isExpiryDue(attempt, nowMs)) continue;
     if (filter.runId !== undefined && attempt.runId !== filter.runId) continue;
     if (
-      filter.utcDay !== undefined &&
-      attempt.reservedAt.slice(0, 10) !== filter.utcDay
+      filter.day !== undefined &&
+      calendarDay(new Date(attempt.reservedAt), filter.timeZone ?? "UTC") !==
+        filter.day
     ) {
       continue;
     }
@@ -321,6 +352,7 @@ export class PaidCallLedger {
       const policy: Policy = {
         revision: (transaction.state.policy?.revision ?? 0) + 1,
         ...parsed,
+        dayCapTimezone: parsed.dayCapTimezone ?? "UTC",
       };
       await transaction.append([
         {
@@ -355,6 +387,12 @@ export class PaidCallLedger {
   public async reserve(input: ReserveInput): Promise<AttemptState> {
     const parsed = reserveInputSchema.parse(input);
     return this.store.transact(async (transaction) => {
+      const now = this.#clock();
+      const expiryEvents = this.#expiryEvents(transaction.state, now);
+      if (expiryEvents.length > 0) {
+        await transaction.append(expiryEvents);
+      }
+
       const state = transaction.state;
       const policy = currentPolicy(state);
       assertProviderIdentityUnused(state, parsed.provider);
@@ -372,8 +410,6 @@ export class PaidCallLedger {
         );
       }
 
-      const now = this.#clock();
-      const expiryEvents = this.#expiryEvents(state, now);
       const key = state.logicalKeys.get(parsed.logicalKey);
       const activeAttempt = [...state.attempts.values()]
         .filter((attempt) => attempt.logicalKey === parsed.logicalKey)
@@ -413,7 +449,8 @@ export class PaidCallLedger {
       }
 
       const nowMs = now.getTime();
-      const utcDay = now.toISOString().slice(0, 10);
+      const dayCapTimezone = policy.dayCapTimezone ?? "UTC";
+      const day = calendarDay(now, dayCapTimezone);
       const estimate = BigInt(parsed.estimatedCostMicros);
       const runExposure = effectiveExposure(
         state,
@@ -432,14 +469,19 @@ export class PaidCallLedger {
           },
         );
       }
-      const dayExposure = effectiveExposure(state, { utcDay }, nowMs);
+      const dayExposure = effectiveExposure(
+        state,
+        { day, timeZone: dayCapTimezone },
+        nowMs,
+      );
       if (dayExposure + estimate > BigInt(policy.dayCapMicros)) {
         throw new LedgerError(
           "CAP_EXCEEDED",
-          "The UTC-day cap would be exceeded",
+          "The configured day cap would be exceeded",
           {
             dimension: "day",
-            utcDay,
+            day,
+            timeZone: dayCapTimezone,
             capMicros: policy.dayCapMicros,
             exposureMicros: dayExposure.toString(),
             estimateMicros: parsed.estimatedCostMicros,
@@ -452,7 +494,7 @@ export class PaidCallLedger {
       const expiresAt = reservationDeadline(nowMs, policy.reservationTtlMs);
       const reservation: UnhashedLedgerEvent = {
         schemaVersion: 1,
-        sequence: state.eventCount + expiryEvents.length + 1,
+        sequence: state.eventCount + 1,
         eventId: this.#idFactory("evt"),
         type: "call_reserved",
         recordedAt: now.toISOString(),
@@ -468,7 +510,7 @@ export class PaidCallLedger {
           provider: parsed.provider,
         },
       };
-      await transaction.append([...expiryEvents, reservation]);
+      await transaction.append([reservation]);
       const attempt = transaction.state.attempts.get(attemptId);
       if (attempt === undefined) {
         throw new LedgerError(
@@ -1138,12 +1180,17 @@ export class PaidCallLedger {
           },
         );
       }
-      const utcDay = now.toISOString().slice(0, 10);
-      const dayExposure = effectiveExposure(state, { utcDay }, now.getTime());
+      const dayCapTimezone = policy.dayCapTimezone ?? "UTC";
+      const day = calendarDay(now, dayCapTimezone);
+      const dayExposure = effectiveExposure(
+        state,
+        { day, timeZone: dayCapTimezone },
+        now.getTime(),
+      );
       if (dayExposure + estimate > BigInt(policy.dayCapMicros)) {
         throw new LedgerError(
           "CAP_EXCEEDED",
-          "The UTC-day cap would be exceeded",
+          "The configured day cap would be exceeded",
           {
             dimension: "day",
           },
@@ -1219,7 +1266,8 @@ export class PaidCallLedger {
   public async status(): Promise<LedgerStatus> {
     const state = await this.store.read();
     const now = this.#clock();
-    const currentUtcDay = now.toISOString().slice(0, 10);
+    const currentDayTimezone = state.policy?.dayCapTimezone ?? "UTC";
+    const currentDay = calendarDay(now, currentDayTimezone);
     const runExposureMicros = new Map<string, bigint>();
     const expiryEligibleAttemptIds: string[] = [];
     let currentDayExposureMicros = 0n;
@@ -1232,7 +1280,10 @@ export class PaidCallLedger {
         (runExposureMicros.get(attempt.runId) ?? 0n) +
           attempt.effectiveCostMicros,
       );
-      if (attempt.reservedAt.slice(0, 10) === currentUtcDay) {
+      if (
+        calendarDay(new Date(attempt.reservedAt), currentDayTimezone) ===
+        currentDay
+      ) {
         currentDayExposureMicros += attempt.effectiveCostMicros;
       }
     }
@@ -1244,7 +1295,8 @@ export class PaidCallLedger {
         ));
     return {
       ...state,
-      currentUtcDay,
+      currentDay,
+      currentDayTimezone,
       currentDayExposureMicros,
       runExposureMicros,
       expiryEligibleAttemptIds,
@@ -1259,7 +1311,8 @@ export class PaidCallLedger {
       ...(status.policy === undefined ? {} : { policy: status.policy }),
       eventCount: status.eventCount,
       headHash: status.headHash,
-      currentUtcDay: status.currentUtcDay,
+      currentDay: status.currentDay,
+      currentDayTimezone: status.currentDayTimezone,
       currentDayExposureMicros: status.currentDayExposureMicros.toString(),
       runExposureMicros: Object.fromEntries(
         [...status.runExposureMicros].map(([runId, exposure]) => [

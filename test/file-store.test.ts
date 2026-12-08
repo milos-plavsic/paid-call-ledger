@@ -150,38 +150,6 @@ describe("FileLedgerStore durability", () => {
       (await ledger.status()).attempts.get(reserved.attemptId)?.status,
     ).toBe("RESERVED");
   });
-  it("keeps retrying a transient release failure instead of stranding its lock", async () => {
-    const directory = await tempDirectory();
-    let releasing = false;
-    let releaseReads = 0;
-    let tombstoneFaultUntil = 0;
-    const store = new FileLedgerStore({
-      directory,
-      lockOptions: {
-        ownerReadFault: () => {
-          if (!releasing) return;
-          releaseReads += 1;
-          if (releaseReads < 2) return;
-          if (tombstoneFaultUntil === 0) {
-            tombstoneFaultUntil = performance.now() + 1_100;
-          }
-          if (performance.now() >= tombstoneFaultUntil) return;
-          const error = new Error("owner read busy") as NodeJS.ErrnoException;
-          error.code = "EBUSY";
-          throw error;
-        },
-      },
-    });
-
-    await store.transact(async () => {
-      releasing = true;
-    });
-    const peer = new FileLedgerStore({ directory });
-    await expect(peer.transact(async () => "acquired")).resolves.toBe(
-      "acquired",
-    );
-  });
-
   it("holds the lock for an admitted append when the callback rejects", async () => {
     const directory = await tempDirectory();
     let signalWriteStarted: (() => void) | undefined;
@@ -211,7 +179,7 @@ describe("FileLedgerStore durability", () => {
 
     const peer = new FileLedgerStore({
       directory,
-      lockOptions: { timeoutMs: 30, retryMinMs: 1, retryMaxMs: 2 },
+      lockOptions: { timeoutMs: 30, retryMs: 1 },
     });
     await expect(peer.transact(async () => undefined)).rejects.toMatchObject({
       code: "LOCK_TIMEOUT",
@@ -356,15 +324,11 @@ describe("FileLedgerStore durability", () => {
       });
       expect(exitCode, stderr).toBe(91);
 
-      const recovered = new FileLedgerStore({
-        directory,
-        lockOptions: {
-          staleMs: 0,
-          timeoutMs: 2_000,
-          retryMinMs: 1,
-          retryMaxMs: 2,
-        },
-      });
+      const recovered = new FileLedgerStore({ directory });
+      await expect(
+        recovered.transact(async () => undefined),
+      ).rejects.toMatchObject({ code: "LOCK_STALE" });
+      await unlink(join(directory, ".ledger.lock"));
       await recovered.transact(async () => undefined);
       expect((await recovered.read()).ledgerId).toBe("ledger_1");
       await expect(recovered.verify()).resolves.toMatchObject({

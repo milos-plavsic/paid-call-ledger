@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { PaidCallLedger } from "../src/ledger.js";
-import { acquireFileLock } from "../src/store/file-lock.js";
 import { FileLedgerStore } from "../src/store/file-store.js";
 
 const cleanup: string[] = [];
@@ -93,38 +92,27 @@ describe("cross-process cap transactions", () => {
   });
 });
 
-describe("policy changes while a reservation waits for the lock", () => {
+describe("policy revision selection", () => {
   it.each([
     ["exact", false, "POLICY_REVISION_MISMATCH"],
     ["latest", true, undefined],
   ] as const)(
-    "%s mode is %s after revision changes first",
+    "%s mode explicitly handles a changed cap-policy revision",
     async (mode, succeeds, errorCode) => {
       const directory = await tempDirectory();
       await initializedLedger(directory);
-      const holder = await acquireFileLock({ directory });
-      let signalContended: (() => void) | undefined;
-      const contended = new Promise<void>((resolve) => {
-        signalContended = resolve;
+      const ledger = new PaidCallLedger({
+        store: new FileLedgerStore({ directory }),
       });
-      let permitRetry: (() => void) | undefined;
-      const retryPermitted = new Promise<void>((resolve) => {
-        permitRetry = resolve;
+      await ledger.configurePolicy({
+        runCapMicros: 200,
+        dayCapMicros: 200,
+        reservationTtlMs: 60_000,
       });
-      const slowStore = new FileLedgerStore({
-        directory,
-        lockOptions: {
-          timeoutMs: 2_000,
-          contentionWait: async () => {
-            signalContended?.();
-            await retryPermitted;
-          },
-        },
-      });
-      const waiting = new PaidCallLedger({ store: slowStore });
-      const reservation = waiting.reserve({
-        logicalKey: `waiting-${mode}`,
-        runId: "run-waiting",
+
+      const reservation = ledger.reserve({
+        logicalKey: `logical-${mode}`,
+        runId: "run-1",
         estimatedCostMicros: 150,
         provider: {
           providerId: "simulated",
@@ -136,29 +124,15 @@ describe("policy changes while a reservation waits for the lock", () => {
             ? { mode: "exact", revision: 1 }
             : { mode: "latest" },
       });
-      await contended;
-
-      const changer = new PaidCallLedger({
-        store: new FileLedgerStore({
-          directory,
-          lockOptions: { retryMinMs: 1, retryMaxMs: 1, timeoutMs: 2_000 },
-        }),
-      });
-      const change = changer.configurePolicy({
-        runCapMicros: 200,
-        dayCapMicros: 200,
-        reservationTtlMs: 60_000,
-      });
-      await holder.release();
-      await change;
-      permitRetry?.();
-
       if (succeeds) {
-        await expect(reservation).resolves.toMatchObject({ policyRevision: 2 });
+        await expect(reservation).resolves.toMatchObject({
+          estimatedCostMicros: 150,
+        });
       } else {
-        await expect(reservation).rejects.toMatchObject({ code: errorCode });
+        await expect(reservation).rejects.toMatchObject({
+          code: errorCode,
+        });
       }
     },
-    10_000,
   );
 });

@@ -5,6 +5,7 @@ export type LedgerErrorCode =
   | "INTEGRITY_ERROR"
   | "INVALID_TRANSITION"
   | "LOCK_CORRUPT"
+  | "LOCK_STALE"
   | "LOCK_TIMEOUT"
   | "NOT_FOUND"
   | "POLICY_REVISION_MISMATCH"

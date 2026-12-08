@@ -8,7 +8,7 @@ The first target is a single host using local files. The design favors correctne
 
 ## Goals
 
-- Atomically enforce per-run and per-UTC-day caps across worker processes.
+- Atomically enforce per-run and per-day caps across cooperating local processes, with a configurable timezone (UTC by default).
 - Make the idempotency key identify one logical call across restarts and worker handovers.
 - Represent an uncertain provider charge as `INCONCLUSIVE`, never as failure or permission to retry.
 - Support automatic provider lookup when available and evidence-backed manual reconciliation when it is not.
@@ -23,7 +23,7 @@ The first target is a single host using local files. The design favors correctne
 - Exactly-once execution at the provider. The ledger provides at-most-one dispatch by default for a logical key; an operator may explicitly accept possible duplicate charging.
 - Proving whether a provider charged an unobservable request when it offers no request lookup.
 - Cryptographic authenticity against an attacker who can rewrite both the log and checkpoint.
-- Real provider integrations, currency conversion, invoices, billing-report ingestion pipelines, or a database implementation.
+- Provider SDKs, credentials, application-specific adapters, currency conversion, invoices, and billing-report ingestion pipelines.
 - High-volume optimization, compaction, multi-host consensus, or remote durability.
 
 ## Anti-goals
@@ -69,13 +69,19 @@ Per-key concurrency could improve, but caps still require a global transaction. 
 - A reservation durably binds the attempt to a caller-supplied `providerId`, non-secret `accountScope`, and attempt-specific `lookupKey` before dispatch. The high-level executor obtains these from the selected adapter; the lookup key is not assumed to be the provider's response ID.
 - All costs are non-negative integer micro-units (`costMicros`) within JavaScript's safe-integer range. The library is currency-neutral; a ledger configuration records one currency code and all estimates, caps, and measurements use that currency.
 - Accounting converts individual amounts to `bigint` before addition and comparison, so many valid events cannot overflow a total. JSON status/CLI totals are canonical base-10 strings; typed library summaries expose `bigint` totals.
-- Day caps use UTC calendar days, derived from an injected clock for deterministic tests.
+- Day caps use calendar days in the configured policy timezone, default `UTC`, derived from an injected clock for deterministic tests.
 
 Integer micro-units avoid floating-point comparison errors and keep JSON interoperable. Supporting arbitrary precision or sub-micro pricing can be added later by changing the public amount representation to canonical decimal strings in a new schema version.
 
+### Usage pricing
+
+A pricing revision identifies a provider, model, currency, and schedules for uncached input, output, cache reads, and named cache-write types. Cache writes may define multiple named rates. Each schedule is flat or uses context-length tiers with strictly increasing upper bounds and a final unbounded rate. A tiered schedule requires measured context length.
+
+Usage is strict: `uncachedInputTokens` and `outputTokens` are required; `cacheReadTokens`, named `cacheWriteTokens`, and `contextLengthTokens` are optional. Exact per-million-token charges across all reported usage types are summed before rounding up once to the next micro-unit for the complete call. If the provider reports a usage field or cache-write type for which the selected pricing revision has no rate, or if no context tier covers the measured length, pricing fails. The executor records the attempt as `INCONCLUSIVE` rather than settling at zero cost.
+
 ### Policy revisions
 
-Cap policy is durable ledger state with a monotonically increasing revision and `runCapMicros`, `dayCapMicros`, and `reservationTtlMs`. Configuration changes append `policy_configured` events.
+Cap policy is durable ledger state with a monotonically increasing revision and `runCapMicros`, `dayCapMicros`, `reservationTtlMs`, and `dayCapTimezone` (default `UTC`). Configuration changes append `policy_configured` events.
 
 Every reservation chooses one explicit policy mode:
 
@@ -149,9 +155,9 @@ Resolution events record `outcome`, `decidedBy` (`provider_response`, `late_resp
 Under the storage lock, replay derives all attempts and computes:
 
 - Per-run exposure: sum of the effective costs of non-expired attempts for `runId`.
-- Per-day exposure: sum for attempts whose reservation timestamp falls on the target UTC day.
+- Per-day exposure: sum for attempts whose reservation timestamp falls on the target calendar day in the policy timezone.
 
-The candidate reservation fits only when both current exposure plus `estimatedCostMicros` are less than or equal to their caps. Because replay, checks, and append happen under one cross-process lock, two callers cannot both consume the same remaining allowance.
+The candidate reservation fits only when both current exposure plus `estimatedCostMicros` are less than or equal to their caps. Because replay, checks, and append happen under one local cross-process lock or one transactional store operation, two callers cannot both consume the same remaining allowance.
 
 Settlement can exceed a cap because actual provider usage may exceed the estimate. Settlement is never rejected: the ledger records the truth and reports an over-cap condition in status. Future reservations remain blocked until their relevant exposure allows them. This is a guarantee about pre-call authorization, not a guarantee that providers cannot overrun estimates.
 
@@ -201,13 +207,9 @@ The chain and checkpoint detect accidental corruption and edits limited to the l
 
 ## File locking
 
-The file store prepares a unique synced staging file containing owner metadata (`pid`, random token, acquisition time), then publishes it as the canonical lock using exclusive hard-link creation. Hard-link publication fails if any canonical path already exists, avoiding POSIX rename-over-empty-directory behavior and a crash-created lock with missing identity. Abandoned staging files are harmless and may be cleaned later. Contenders retry with bounded jitter until a configured timeout.
+The reference store writes owner metadata (`pid`, random token, acquisition time) to a unique staging file and publishes it as `.ledger.lock` with exclusive hard-link creation. Contenders wait for a live owner until a configured timeout. A lock whose recorded PID is no longer running is reported as `LOCK_STALE`; the library does not reclaim it automatically. An operator must confirm that no writer remains and remove the stale lock before retrying. Staging files left by a crash before publication are ignored.
 
-A canonical lock is reclaimable only when its age exceeds the stale threshold and the recorded local PID is demonstrably absent. Contenders serialize stale recovery through an immutable chain tied to that canonical token. A reaper generation is first fully written and synced in a unique staging file, then published by an exclusive hard link to a deterministic generation path. Each claim attempt has a fresh token, so an attempt that yielded cannot re-enter its old generation while a successor exists. If a generation's PID dies, contenders race to publish exactly one immutable successor path derived from that generation token. No generation is removed or overwritten while the canonical token can still be observed, eliminating incomplete metadata and remove/recreate ABA races. The winning live generation re-reads canonical ownership before moving it to a unique tombstone, with bounded ownership-revalidated retry for Windows sharing violations. Every failure after claiming a generation but before moving the canonical owner publishes an immutable relinquishment record, allowing one successor without conflating process liveness with operation liveness. Canonical acquisition similarly keeps its staging link through ownership verification and retires its publication on pre-return failure. Acquisition has one monotonic deadline across contention, stale recovery, bounded filesystem retries, and clamped jitter; no new canonical publication starts after it. Malformed ownership or PID-liveness uncertainty fails closed rather than risking concurrent writers.
-
-Canonical retirement retains explicit phase state across retries. After the canonical path is moved, verification and deletion resume from the same token-specific tombstone instead of re-reading the absent canonical path. Failed-publication rollback retries transient sharing violations until its owned canonical path is safely retired; advisory staging cleanup is not awaited before returning a successfully verified lock.
-
-This is a single-host protocol. Network filesystems, containers with unrelated PID namespaces, and multiple machines are unsupported. Every operation releases the lock in `finally`; crashes are handled by stale-lock recovery.
+This is intentionally a small single-host lock for cooperating processes on a local filesystem. It is not suitable for network filesystems, unrelated PID namespaces, or multiple machines. A different environment can implement the `LedgerStore` transaction interface using its own transactional locking.
 
 ## Storage and library interfaces
 
@@ -223,7 +225,7 @@ The executor appends `INCONCLUSIVE` when it observes a timeout or ambiguous tran
 
 The ESM CLI provides:
 
-- `status`: validated JSON summary by policy revision, UTC day, run, state, and over-cap warnings.
+- `status`: validated JSON summary by policy revision, configured day, run, state, and over-cap warnings.
 - `verify`: read-only full-chain and checkpoint verification; nonzero exit and physical line on failure.
 - `reconcile`: manual evidence-backed resolution arguments. Automatic provider lookup remains in the library because adapters and credentials are application-owned.
 - `expire`: append expiry events for eligible `RESERVED` attempts and report what changed.
@@ -248,7 +250,7 @@ Required acceptance tests:
 5. A child process killed after reserve and before settle leaves durable state that another process reconciles, with lookup and no-lookup variants.
 6. A cap revision changed while a reservation waits on the lock is applied only in `latest` mode and refused in `exact` mode.
 
-Additional tests cover expiry eligibility, inconclusive non-expiry, settlement over cap, conflicting double settlement, stale lock recovery, crash windows around checkpoint replacement, partial-tail recovery, invalid/unknown event schemas, UTC day boundaries, unsafe monetary values, evidence validation/redaction, and CLI exit behavior.
+Additional tests cover expiry eligibility, inconclusive non-expiry, settlement over cap, conflicting double settlement, stale-lock refusal and manual cleanup, crash windows around checkpoint replacement, partial-tail recovery, invalid/unknown event schemas, timezone day boundaries, usage-type/context-tier pricing, unknown usage rejection, unsafe monetary values, evidence validation/redaction, and CLI exit behavior.
 
 ## Reliability, security, privacy, and observability
 
@@ -261,13 +263,11 @@ Additional tests cover expiry eligibility, inconclusive non-expiry, settlement o
 
 ## Replay growth and future evolution
 
-The first implementation performs O(number of events) replay for each locked mutation and full verification. This is appropriate while logs remain modest and mutation latency stays inside the application's budget. The README will avoid a fabricated universal event threshold: hardware, filesystem, event size, and call rate dominate. Operators should benchmark their actual ledger and treat sustained replay/lock latency (for example, p95 above their pre-call budget) or large startup scans as the trigger.
-
-The next step is a periodically written snapshot containing derived state, schema version, covered sequence, and covered head hash. The snapshot is only a cache: validate its anchor against the authoritative log/checkpoint, replay the suffix, and rebuild it when invalid. Later multi-host use should replace the file store with a transactional database/advisory-lock implementation and externally anchor signed head hashes. Neither optimization changes domain events or public reconciliation semantics.
+The file store now refreshes a disposable snapshot containing derived state, schema version, covered sequence, covered head hash, state digest, and HMAC. Reads still validate the complete authoritative log/hash chain, accept the snapshot only when its external-key HMAC, state digest, and event anchor match, and replay the suffix. Missing keys, malformed snapshots, or mismatches fall back to full replay; `verify` always performs full replay. The snapshot is an acceleration cache, not an independent source of truth. Replay remains O(number of events) for full verification and when no valid snapshot is available. Operators should benchmark their actual ledger and treat sustained replay/lock latency (for example, p95 above their pre-call budget) or large startup scans as the trigger. Later multi-host use should replace the file store with a transactional database/advisory-lock implementation and externally anchor signed head hashes. Neither optimization changes domain events or public reconciliation semantics.
 
 ## Delivery and quality gates
 
-- Package exports ESM JavaScript, type declarations, and explicit public entry points; Node 22 is enforced in package metadata and CI.
+- Package exports ESM JavaScript, type declarations, and explicit public entry points; Node 22–24 are supported and tested in CI.
 - CI installs from the lockfile, type-checks, tests, builds, and verifies formatting/lint rules on Linux and Windows because file semantics matter.
 - The README states guarantees, non-guarantees, operating assumptions, quick-start usage, state semantics, reconciliation procedure, integrity threat model, and scaling guidance.
 - A short design-decisions note records consequential calls and alternatives.

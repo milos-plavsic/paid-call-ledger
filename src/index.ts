@@ -71,12 +71,12 @@ export {
   type TokenUsage,
 } from "./pricing.js";
 export {
-  createAideProviderAdapter,
-  executeAideModelCall,
-  type AideModelProvider,
-  type AideModelResponse,
-  type ExecuteAideModelCallInput,
-} from "./aide-adapter.js";
+  createPricedProviderAdapter,
+  executePricedProviderCall,
+  type PricedModelProvider,
+  type PricedProviderResponse,
+  type ExecutePricedCallInput,
+} from "./priced-provider-adapter.js";
 export {
   SqlLedgerStore,
   type SqlClient,

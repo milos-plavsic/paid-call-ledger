@@ -20,12 +20,25 @@ export const providerIdentitySchema = z
 
 export type ProviderIdentity = z.infer<typeof providerIdentitySchema>;
 
+const timeZoneSchema = z
+  .string()
+  .min(1)
+  .refine((timeZone) => {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
 export const policySchema = z
   .object({
     revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     runCapMicros: moneyMicrosSchema,
     dayCapMicros: moneyMicrosSchema,
     reservationTtlMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    dayCapTimezone: timeZoneSchema.optional(),
   })
   .strict();
 

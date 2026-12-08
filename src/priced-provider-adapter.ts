@@ -6,32 +6,28 @@ import {
   type ExecutePaidCallInput,
   type PaidCallResult,
 } from "./executor.js";
-import { ModelPricingTable } from "./pricing.js";
+import { ModelPricingTable, type TokenUsage } from "./pricing.js";
 import type { ProviderAdapter, ProviderCallResult } from "./reconciler.js";
-import type { PaidCallLedger } from "./ledger.js";
 
-export interface AideModelUsage {
-  readonly inputTokens?: number;
-  readonly outputTokens?: number;
-}
+export type PricedProviderUsage = TokenUsage;
 
-export interface AideModelResponse<Response = unknown> {
+export interface PricedProviderResponse<Response = unknown> {
   readonly response?: Response;
   readonly text?: string;
   readonly model: string;
-  readonly usage?: AideModelUsage;
+  readonly usage?: PricedProviderUsage;
   readonly reference?: string;
 }
 
-export interface AideModelProvider<Request = unknown, Response = unknown> {
-  generateText(input: Request): Promise<AideModelResponse<Response>>;
+export interface PricedModelProvider<Request = unknown, Response = unknown> {
+  generateText(input: Request): Promise<PricedProviderResponse<Response>>;
 }
 
-export interface ExecuteAideModelCallInput<Request, Response> extends Omit<
-  ExecutePaidCallInput<Request, AideModelResponse<Response>>,
+export interface ExecutePricedCallInput<Request, Response> extends Omit<
+  ExecutePaidCallInput<Request, PricedProviderResponse<Response>>,
   "adapter"
 > {
-  readonly modelProvider: AideModelProvider<Request, Response>;
+  readonly modelProvider: PricedModelProvider<Request, Response>;
   readonly pricing: ModelPricingTable;
   readonly pricingRevision: string;
   readonly providerId: string;
@@ -49,8 +45,8 @@ function digest(value: unknown): string {
     .digest("hex");
 }
 
-export function createAideProviderAdapter<Request, Response>(input: {
-  readonly provider: AideModelProvider<Request, Response>;
+export function createPricedProviderAdapter<Request, Response>(input: {
+  readonly provider: PricedModelProvider<Request, Response>;
   readonly pricing: ModelPricingTable;
   readonly pricingRevision: string;
   readonly providerId: string;
@@ -60,7 +56,7 @@ export function createAideProviderAdapter<Request, Response>(input: {
     readonly logicalKey: string;
     readonly attemptToken: string;
   }) => string;
-}): ProviderAdapter<Request, AideModelResponse<Response>> {
+}): ProviderAdapter<Request, PricedProviderResponse<Response>> {
   return {
     providerId: input.providerId,
     accountScope: input.accountScope,
@@ -70,10 +66,7 @@ export function createAideProviderAdapter<Request, Response>(input: {
     call: async ({ request }) => {
       const result = await input.provider.generateText(request);
       const usage = result.usage;
-      if (
-        usage?.inputTokens === undefined ||
-        usage.outputTokens === undefined
-      ) {
+      if (usage === undefined) {
         throw new LedgerError(
           "VALIDATION_ERROR",
           "provider response omitted token usage",
@@ -83,8 +76,7 @@ export function createAideProviderAdapter<Request, Response>(input: {
         providerId: input.providerId,
         model: result.model,
         revision: input.pricingRevision,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
+        usage,
       });
       if (cost.currency !== input.currency) {
         throw new LedgerError(
@@ -96,20 +88,20 @@ export function createAideProviderAdapter<Request, Response>(input: {
           },
         );
       }
-      const settled: ProviderCallResult<AideModelResponse<Response>> = {
+      const settled: ProviderCallResult<PricedProviderResponse<Response>> = {
         kind: "success",
         response: result,
         costMicros: cost.costMicros,
-        reference: `aide:model:${input.providerId}:${result.model}:pricing:${input.pricingRevision}:provider:${digest(result.reference ?? "")}:result:${digest(result)}`,
+        reference: `model-call:${input.providerId}:${result.model}:pricing:${input.pricingRevision}:provider:${digest(result.reference ?? "")}:result:${digest(result)}`,
       };
       return settled;
     },
   };
 }
 
-export async function executeAideModelCall<Request, Response>(
-  input: ExecuteAideModelCallInput<Request, Response>,
-): Promise<PaidCallResult<AideModelResponse<Response>>> {
+export async function executePricedProviderCall<Request, Response>(
+  input: ExecutePricedCallInput<Request, Response>,
+): Promise<PaidCallResult<PricedProviderResponse<Response>>> {
   const {
     modelProvider,
     pricing,
@@ -120,7 +112,7 @@ export async function executeAideModelCall<Request, Response>(
     lookupKeyFor,
     ...execution
   } = input;
-  const adapter = createAideProviderAdapter({
+  const adapter = createPricedProviderAdapter({
     provider: modelProvider,
     pricing,
     pricingRevision,
@@ -134,5 +126,3 @@ export async function executeAideModelCall<Request, Response>(
     adapter,
   });
 }
-
-export type AideLedger = Pick<PaidCallLedger, "reserve" | "store">;

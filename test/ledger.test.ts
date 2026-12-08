@@ -211,7 +211,14 @@ describe("PaidCallLedger caps and policy", () => {
     expect((await ledger.status()).policy?.revision).toBe(1);
   });
 
-  it("uses UTC reservation day for the day cap", async () => {
+  it("uses the configured timezone for day-cap boundaries", async () => {
+    await ledger.configurePolicy({
+      runCapMicros: 200,
+      dayCapMicros: 150,
+      reservationTtlMs: 48 * 60 * 60_000,
+      dayCapTimezone: "America/Los_Angeles",
+    });
+    now = new Date("2026-12-03T23:30:00.000Z");
     await ledger.reserve({
       logicalKey: "logical-1",
       runId: "run-1",
@@ -219,14 +226,25 @@ describe("PaidCallLedger caps and policy", () => {
       provider: provider("lookup-1"),
       policy: { mode: "latest" },
     });
-    now = new Date("2026-12-04T00:00:00.000Z");
 
+    now = new Date("2026-12-04T07:30:00.000Z");
     await expect(
       ledger.reserve({
         logicalKey: "logical-2",
         runId: "run-2",
         estimatedCostMicros: 100,
         provider: provider("lookup-2"),
+        policy: { mode: "latest" },
+      }),
+    ).rejects.toMatchObject({ code: "CAP_EXCEEDED" });
+
+    now = new Date("2026-12-04T08:30:00.000Z");
+    await expect(
+      ledger.reserve({
+        logicalKey: "logical-3",
+        runId: "run-3",
+        estimatedCostMicros: 100,
+        provider: provider("lookup-3"),
         policy: { mode: "latest" },
       }),
     ).resolves.toMatchObject({ estimatedCostMicros: 100 });
@@ -254,6 +272,45 @@ describe("PaidCallLedger caps and policy", () => {
     expect((await ledger.status()).attempts.get(first.attemptId)?.status).toBe(
       "EXPIRED",
     );
+  });
+
+  it("persists expiry events even when the next reservation is rejected", async () => {
+    const expired = await ledger.reserve({
+      logicalKey: "logical-expired",
+      runId: "run-expired",
+      estimatedCostMicros: 50,
+      provider: provider("lookup-expired"),
+      policy: { mode: "latest" },
+    });
+
+    now = new Date("2026-12-03T10:00:30.000Z");
+    await ledger.configurePolicy({
+      runCapMicros: 100,
+      dayCapMicros: 150,
+      reservationTtlMs: 60 * 60_000,
+    });
+    await ledger.reserve({
+      logicalKey: "logical-active",
+      runId: "run-active",
+      estimatedCostMicros: 100,
+      provider: provider("lookup-active"),
+      policy: { mode: "latest" },
+    });
+
+    now = new Date("2026-12-03T10:01:00.001Z");
+    await expect(
+      ledger.reserve({
+        logicalKey: "logical-rejected",
+        runId: "run-rejected",
+        estimatedCostMicros: 60,
+        provider: provider("lookup-rejected"),
+        policy: { mode: "latest" },
+      }),
+    ).rejects.toMatchObject({ code: "CAP_EXCEEDED" });
+
+    expect(
+      (await ledger.status()).attempts.get(expired.attemptId)?.status,
+    ).toBe("EXPIRED");
   });
 
   it("never expires an inconclusive attempt", async () => {
@@ -336,7 +393,6 @@ describe("PaidCallLedger caps and policy", () => {
       policy: { mode: "latest" },
     });
     now = new Date("2026-12-03T10:01:00.001Z");
-    await ledger.expire();
 
     const second = await ledger.reserve({
       logicalKey: "logical-safe",
@@ -347,6 +403,9 @@ describe("PaidCallLedger caps and policy", () => {
     });
     expect(first.attemptNumber).toBe(1);
     expect(second.attemptNumber).toBe(2);
+    expect((await ledger.status()).attempts.get(first.attemptId)?.status).toBe(
+      "EXPIRED",
+    );
   });
 
   it("serializes bigint totals to decimal strings for JSON status", async () => {
