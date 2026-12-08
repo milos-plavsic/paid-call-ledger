@@ -26,10 +26,11 @@ export interface PricedModelProvider<Request = unknown, Response = unknown> {
   generateText(input: Request): Promise<PricedProviderResponse<Response>>;
 }
 
-export interface ExecutePricedProviderCallInput<Request, Response> extends Omit<
-  ExecutePaidCallInput<Request, PricedProviderResponse<Response>>,
-  "adapter"
-> {
+export interface ExecutePricedProviderCallInput<Request, Response>
+  extends Omit<
+    ExecutePaidCallInput<Request, PricedProviderResponse<Response>>,
+    "adapter"
+  > {
   readonly modelProvider: PricedModelProvider<Request, Response>;
   readonly pricing: ModelPricingTable;
   readonly pricingRevision: string;
