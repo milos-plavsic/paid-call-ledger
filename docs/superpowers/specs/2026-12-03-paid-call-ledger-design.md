@@ -267,7 +267,7 @@ The file store now refreshes a disposable snapshot containing derived state, sch
 
 ## Delivery and quality gates
 
-- Package exports ESM JavaScript, type declarations, and explicit public entry points; Node 22 is enforced in package metadata and CI.
+- Package exports ESM JavaScript, type declarations, and explicit public entry points; Node 22–24 are supported and tested in CI.
 - CI installs from the lockfile, type-checks, tests, builds, and verifies formatting/lint rules on Linux and Windows because file semantics matter.
 - The README states guarantees, non-guarantees, operating assumptions, quick-start usage, state semantics, reconciliation procedure, integrity threat model, and scaling guidance.
 - A short design-decisions note records consequential calls and alternatives.
