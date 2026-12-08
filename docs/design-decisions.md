@@ -8,7 +8,7 @@ The public `LedgerStore` interface is the persistence boundary. The ledger owns 
 
 ## Accounting and pricing
 
-Money is represented as non-negative integer micro-units in one configured currency per ledger. Calculations use `bigint` for totals and integer ceiling arithmetic for per-million-token rates.
+Money is represented as non-negative integer micro-units in one configured currency per ledger. Calculations use `bigint` for totals. Exact per-million-token numerators across all usage categories are summed before applying one ceiling operation to the complete call, avoiding per-category rounding.
 
 A pricing revision identifies a provider/model/currency combination and defines rate schedules for:
 
