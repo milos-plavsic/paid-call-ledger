@@ -215,7 +215,7 @@ describe("PaidCallLedger caps and policy", () => {
     await ledger.configurePolicy({
       runCapMicros: 200,
       dayCapMicros: 150,
-      reservationTtlMs: 60_000,
+      reservationTtlMs: 48 * 60 * 60_000,
       dayCapTimezone: "America/Los_Angeles",
     });
     now = new Date("2026-12-03T23:30:00.000Z");
