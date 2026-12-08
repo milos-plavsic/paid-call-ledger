@@ -16,7 +16,12 @@ const rateScheduleSchema = z
   .array(rateSchema)
   .min(1)
   .superRefine((rates, context) => {
-    if (rates.length === 1 && rates[0]?.upToContextTokens === undefined) return;
+    if (
+      rates.length === 1 &&
+      rates[0]?.upToContextTokens === undefined
+    ) {
+      return;
+    }
     let previous = -1;
     for (const [index, rate] of rates.entries()) {
       if (index === rates.length - 1) {
@@ -121,7 +126,10 @@ export class ModelPricingTable {
     for (const entry of parsed) {
       const key = `${entry.providerId}\u0000${entry.model}\u0000${entry.revision}`;
       if (map.has(key)) {
-        throw new LedgerError("VALIDATION_ERROR", "duplicate pricing revision");
+        throw new LedgerError(
+          "VALIDATION_ERROR",
+          "duplicate pricing revision",
+        );
       }
       map.set(key, entry);
     }
@@ -162,7 +170,10 @@ export class ModelPricingTable {
         );
       }
     }
-    if (usage.cacheReadTokens !== undefined && entry.rates.cacheRead === undefined) {
+    if (
+      usage.cacheReadTokens !== undefined &&
+      entry.rates.cacheRead === undefined
+    ) {
       throw new LedgerError(
         "VALIDATION_ERROR",
         "provider reported cache reads without a configured rate",
@@ -185,7 +196,10 @@ export class ModelPricingTable {
 
     add("uncached input", usage.uncachedInputTokens, entry.rates.uncachedInput);
     add("output", usage.outputTokens, entry.rates.output);
-    if (usage.cacheReadTokens !== undefined && entry.rates.cacheRead !== undefined) {
+    if (
+      usage.cacheReadTokens !== undefined &&
+      entry.rates.cacheRead !== undefined
+    ) {
       add("cache read", usage.cacheReadTokens, entry.rates.cacheRead);
     }
     for (const [usageType, tokens] of Object.entries(writeUsage)) {
