@@ -27,6 +27,26 @@ describe("ModelPricingTable", () => {
     ).toEqual({ currency: "USD", costMicros: 7 });
   });
 
+  it("rounds the combined call cost once rather than each usage category", () => {
+    const table = new ModelPricingTable([
+      {
+        ...baseEntry,
+        rates: {
+          uncachedInput: [{ microsPerMillionTokens: 1 }],
+          output: [{ microsPerMillionTokens: 1 }],
+        },
+      },
+    ]);
+    expect(
+      table.calculate({
+        providerId: "openai",
+        model: "model-x",
+        revision: "r1",
+        usage: { uncachedInputTokens: 1, outputTokens: 1 },
+      }),
+    ).toEqual({ currency: "USD", costMicros: 1 });
+  });
+
   it("prices multiple cache-write classes and cache reads", () => {
     const table = new ModelPricingTable([
       {
