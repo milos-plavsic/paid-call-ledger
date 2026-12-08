@@ -211,7 +211,14 @@ describe("PaidCallLedger caps and policy", () => {
     expect((await ledger.status()).policy?.revision).toBe(1);
   });
 
-  it("uses UTC reservation day for the day cap", async () => {
+  it("uses the configured timezone for day-cap boundaries", async () => {
+    await ledger.configurePolicy({
+      runCapMicros: 200,
+      dayCapMicros: 150,
+      reservationTtlMs: 60_000,
+      dayCapTimezone: "America/Los_Angeles",
+    });
+    now = new Date("2026-12-03T07:30:00.000Z");
     await ledger.reserve({
       logicalKey: "logical-1",
       runId: "run-1",
@@ -219,14 +226,25 @@ describe("PaidCallLedger caps and policy", () => {
       provider: provider("lookup-1"),
       policy: { mode: "latest" },
     });
-    now = new Date("2026-12-04T00:00:00.000Z");
 
+    now = new Date("2026-12-04T06:30:00.000Z");
     await expect(
       ledger.reserve({
         logicalKey: "logical-2",
         runId: "run-2",
         estimatedCostMicros: 100,
         provider: provider("lookup-2"),
+        policy: { mode: "latest" },
+      }),
+    ).rejects.toMatchObject({ code: "CAP_EXCEEDED" });
+
+    now = new Date("2026-12-04T08:30:00.000Z");
+    await expect(
+      ledger.reserve({
+        logicalKey: "logical-3",
+        runId: "run-3",
+        estimatedCostMicros: 100,
+        provider: provider("lookup-3"),
         policy: { mode: "latest" },
       }),
     ).resolves.toMatchObject({ estimatedCostMicros: 100 });
