@@ -183,7 +183,7 @@ npm run check
 npm pack --dry-run
 ```
 
-Tests use deterministic simulated providers only; no real model API calls are made. CI runs Node 22 on Linux and Windows.
+Tests use deterministic simulated providers only; no real model API calls are made. CI runs Node 22 and 24 on Linux and Windows.
 
 See [design decisions](docs/design-decisions.md) for the trade-offs behind the implementation and [the detailed design](docs/superpowers/specs/2026-12-03-paid-call-ledger-design.md) for failure semantics.
 
