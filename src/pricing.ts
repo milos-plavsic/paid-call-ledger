@@ -121,10 +121,7 @@ export class ModelPricingTable {
     for (const entry of parsed) {
       const key = `${entry.providerId}\u0000${entry.model}\u0000${entry.revision}`;
       if (map.has(key)) {
-        throw new LedgerError(
-          "VALIDATION_ERROR",
-          "duplicate pricing revision",
-        );
+        throw new LedgerError("VALIDATION_ERROR", "duplicate pricing revision");
       }
       map.set(key, entry);
     }
@@ -182,19 +179,11 @@ export class ModelPricingTable {
       tokens: number,
       rates: readonly UsageRate[],
     ) => {
-      const rate = rateForContext(
-        rates,
-        usage.contextLengthTokens,
-        usageType,
-      );
+      const rate = rateForContext(rates, usage.contextLengthTokens, usageType);
       total += ceilMillionCost(tokens, rate.microsPerMillionTokens);
     };
 
-    add(
-      "uncached input",
-      usage.uncachedInputTokens,
-      entry.rates.uncachedInput,
-    );
+    add("uncached input", usage.uncachedInputTokens, entry.rates.uncachedInput);
     add("output", usage.outputTokens, entry.rates.output);
     if (
       usage.cacheReadTokens !== undefined &&
