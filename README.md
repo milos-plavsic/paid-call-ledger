@@ -9,7 +9,7 @@ It is intentionally conservative: a lost response is still a possible charge.
 Within one correctly protected local ledger directory on one host:
 
 - A reservation is durably recorded before the provider adapter is invoked.
-- Per-run and per-UTC-day caps are checked in the same cross-process transaction that records the reservation.
+- Per-run and per-day caps are checked in the same local transaction that records the reservation. Day boundaries use the configured IANA timezone, defaulting to `UTC`.
 - A logical key cannot be dispatched again while its attempt is active, charged, or inconclusive.
 - A timeout, crash, dropped connection, or ambiguous transport failure does not become a free retry. Its reserved amount keeps counting.
 - A late response settles the original attempt using measured usage. Identical settlement is idempotent; conflicting settlement is rejected.
@@ -47,7 +47,7 @@ The repository is currently the source of truth; publishing to npm is not part o
 
 For a multi-process or multi-host deployment, use `SqlLedgerStore` with the PostgreSQL transaction pool already owned by the host application and apply `sql/001_paid_call_ledger.sql`. `FileLedgerStore` remains the simple local/single-host implementation. The SQL adapter never creates a second connection pool or adds a database runtime dependency; the host supplies a transaction callback, so cap checks and event appends execute under one database transaction.
 
-The priced-provider boundary is `executePricedProviderCall`: it requires measured input/output token usage and a versioned `ModelPricingTable`. Missing usage or unknown pricing remains `INCONCLUSIVE`; it is never treated as a zero-cost success. Pricing revisions and a digest of the provider result are retained in settlement evidence.
+The priced-provider boundary is `executePricedProviderCall`: a versioned `ModelPricingTable` prices uncached input, output, cache reads, and named cache-write usage types. Each usage type can define rates by context-length tier. Usage dimensions not covered by the selected table, missing required usage, and unknown pricing remain `INCONCLUSIVE`; they are never treated as zero-cost success.
 
 ## Quick start
 
@@ -153,8 +153,8 @@ The ledger directory contains:
 - `head.json`: trusted last acknowledged sequence/hash, used to detect final-line deletion.
 - `snapshot.json`: disposable HMAC-protected derived-state cache anchored to a sequence/hash; it is never authoritative. It is used only when `snapshotIntegrityKey` is supplied from outside the ledger directory.
 - `append.json`: temporary write-ahead intent that makes a multi-event append one recoverable batch.
-- `.ledger.lock`: short-lived owner-metadata file, published exclusively with a hard link.
-- `.ledger.lock.reap-*`: immutable internal stale-lock recovery generations and relinquishment records. They are published from synced staging files and may remain after recovery; generations for old lock tokens are ignored by normal operation.
+- `.ledger.lock`: owner-metadata file, published exclusively with a hard link.
+- `.ledger.lock.stage-*`: temporary owner-metadata files. A crash before publication may leave one behind; it is ignored by normal operation.
 - `recovery.json`: temporary durable intent while partial-tail recovery is in progress.
 - `quarantine/`: incomplete crash-tail bytes preserved during recovery.
 
@@ -164,7 +164,7 @@ Here, “durable” means recoverable after an application/worker process crash 
 
 `status` and `verify` are lock-free, read-only inspections: they never create or repair storage. They double-read checkpoint and intent generations and retry during an active mutation, so the returned view is internally coherent; status returns the last checkpointed state while an append is in progress. Verification checks the physical checkpointed log before reporting a generic pending intent, so damage still names its actual line. An intent without its log/checkpoint is corruption, not an empty ledger. Windows sharing violations during atomic replacement and inspection receive bounded retries. Log lines must use the library's canonical UTF-8 JSON encoding, which makes duplicate properties and invalid UTF-8 integrity failures rather than parser-dependent interpretations. Divergence at or before the checkpoint fails closed.
 
-Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, any present intent file, and `snapshot.json` together; the snapshot is optional and can be rebuilt. Do not put it on NFS/SMB, share it between machines, or manually remove a lock whose owner may still be alive. Malformed lock ownership and uncertain PID liveness fail closed.
+Store the directory on a protected local filesystem. Back up `ledger.jsonl`, `head.json`, any present intent file, and `snapshot.json` together; the snapshot is optional and can be rebuilt. Do not put it on NFS/SMB or share it between machines. A lock left by a crashed process is reported as stale; after confirming that no process is writing to the ledger, remove `.ledger.lock` manually before retrying. Malformed lock ownership and uncertain PID liveness fail closed.
 
 For stronger tamper evidence, periodically sign and publish the head hash to an independent append-only audit system or immutable object store.
 
