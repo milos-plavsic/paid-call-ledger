@@ -487,7 +487,7 @@ export class PaidCallLedger {
       .object({ attemptId: identifierSchema })
       .strict()
       .parse(input);
-    await this.store.transact(async (transaction) => {
+    const expired = await this.store.transact(async (transaction) => {
       const attempt = transaction.state.attempts.get(parsed.attemptId);
       if (attempt === undefined) {
         throw new LedgerError("NOT_FOUND", "Attempt was not found", parsed);
@@ -504,11 +504,7 @@ export class PaidCallLedger {
             payload: { attemptId: attempt.attemptId },
           },
         ]);
-        throw new LedgerError(
-          "RESERVATION_EXPIRED",
-          "The reservation expired before dispatch",
-          { attemptId: attempt.attemptId },
-        );
+        return true;
       }
       await transaction.append([
         {
@@ -520,7 +516,15 @@ export class PaidCallLedger {
           payload: { attemptId: attempt.attemptId, ownerPid: process.pid },
         },
       ]);
+      return false;
     });
+    if (expired) {
+      throw new LedgerError(
+        "RESERVATION_EXPIRED",
+        "The reservation expired before dispatch",
+        { attemptId: parsed.attemptId },
+      );
+    }
   }
 
   public async markInconclusive(input: {
