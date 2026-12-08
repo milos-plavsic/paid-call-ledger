@@ -59,9 +59,9 @@ describe("SqlLedgerStore", () => {
   it("persists and replays the same events through an injected transaction client", async () => {
     const database = new FakeSqlDatabase();
     const store = new SqlLedgerStore({
-        ledgerKey: "production-ledger",
-        database,
-      });
+      ledgerKey: "production-ledger",
+      database,
+    });
     const ledger = new PaidCallLedger({ store });
     await ledger.initialize({ ledgerId: "test-ledger", currency: "USD" });
     await ledger.configurePolicy({
