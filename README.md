@@ -45,7 +45,7 @@ npm run build
 
 The repository is currently the source of truth; publishing to npm is not part of this delivery. Consumers can also install a tarball produced by `npm pack`.
 
-For a multi-process or multi-host deployment, use `SqlLedgerStore` with the PostgreSQL transaction pool already owned by the host application and apply `sql/001_paid_call_ledger.sql`. `FileLedgerStore` remains the simple local/single-host implementation. The SQL adapter never creates a second connection pool or adds a database runtime dependency; the host supplies a transaction callback, so cap checks and event appends execute under one database transaction.
+`LedgerStore` is the persistence boundary. `FileLedgerStore` is the local single-host implementation; `SqlLedgerStore` is an optional PostgreSQL implementation that accepts a transaction callback. Other storage systems can implement the same interface. Store-specific connection management remains outside the domain layer.
 
 The priced-provider boundary is `executePricedProviderCall`: a versioned `ModelPricingTable` prices uncached input, output, cache reads, and named cache-write usage types. Each usage type can define rates by context-length tier. Usage dimensions not covered by the selected table, missing required usage, and unknown pricing remain `INCONCLUSIVE`; they are never treated as zero-cost success.
 
@@ -67,6 +67,7 @@ await ledger.configurePolicy({
   runCapMicros: 2_000_000,
   dayCapMicros: 50_000_000,
   reservationTtlMs: 5 * 60_000,
+  dayCapTimezone: "UTC",
 });
 
 declare const adapter: ProviderAdapter<{ prompt: string }, { text: string }>;
