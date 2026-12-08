@@ -75,7 +75,7 @@ export {
   executePricedProviderCall,
   type PricedModelProvider,
   type PricedProviderResponse,
-  type ExecutePricedProviderCallInput,
+  type ExecutePricedCallInput,
 } from "./priced-provider-adapter.js";
 export {
   SqlLedgerStore,
