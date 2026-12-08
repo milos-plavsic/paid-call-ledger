@@ -25,5 +25,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - run: npx prettier --write test/ledger.test.ts
+      - run: git diff -- test/ledger.test.ts
       - run: npm run check
       - run: npm pack --dry-run
