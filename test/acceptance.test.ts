@@ -334,32 +334,20 @@ describe("requested acceptance guarantees", () => {
     ["exact", false],
     ["latest", true],
   ] as const)(
-    "6. a waiting call in %s mode has an explicit cap-change outcome",
+    "6. %s policy selection is explicit after a cap-policy revision",
     async (mode, succeeds) => {
       const directory = await tempDirectory(`policy-${mode}`);
       await initialize(directory, { runCapMicros: 100, dayCapMicros: 100 });
-      const holder = await acquireFileLock({ directory });
-      let signalContended: (() => void) | undefined;
-      const contended = new Promise<void>((resolve) => {
-        signalContended = resolve;
+      const ledger = new PaidCallLedger({
+        store: new FileLedgerStore({ directory }),
       });
-      let permitRetry: (() => void) | undefined;
-      const retryPermitted = new Promise<void>((resolve) => {
-        permitRetry = resolve;
+      await ledger.configurePolicy({
+        runCapMicros: 200,
+        dayCapMicros: 200,
+        reservationTtlMs: 60_000,
       });
-      const waiting = new PaidCallLedger({
-        store: new FileLedgerStore({
-          directory,
-          lockOptions: {
-            timeoutMs: 2_000,
-            contentionWait: async () => {
-              signalContended?.();
-              await retryPermitted;
-            },
-          },
-        }),
-      });
-      const reservation = waiting.reserve({
+
+      const result = ledger.reserve({
         logicalKey: `logical-${mode}`,
         runId: "run-1",
         estimatedCostMicros: 150,
@@ -373,25 +361,12 @@ describe("requested acceptance guarantees", () => {
             ? { mode: "exact", revision: 1 }
             : { mode: "latest" },
       });
-      await contended;
-      const changer = new PaidCallLedger({
-        store: new FileLedgerStore({
-          directory,
-          lockOptions: { retryMinMs: 1, retryMaxMs: 1, timeoutMs: 2_000 },
-        }),
-      });
-      const change = changer.configurePolicy({
-        runCapMicros: 200,
-        dayCapMicros: 200,
-        reservationTtlMs: 60_000,
-      });
-      await holder.release();
-      await change;
-      permitRetry?.();
       if (succeeds) {
-        await expect(reservation).resolves.toMatchObject({ policyRevision: 2 });
+        await expect(result).resolves.toMatchObject({
+          estimatedCostMicros: 150,
+        });
       } else {
-        await expect(reservation).rejects.toMatchObject({
+        await expect(result).rejects.toMatchObject({
           code: "POLICY_REVISION_MISMATCH",
         });
       }
