@@ -6,13 +6,10 @@ import {
   type ExecutePaidCallInput,
   type PaidCallResult,
 } from "./executor.js";
-import { ModelPricingTable } from "./pricing.js";
+import { ModelPricingTable, type TokenUsage } from "./pricing.js";
 import type { ProviderAdapter, ProviderCallResult } from "./reconciler.js";
 
-export interface PricedProviderUsage {
-  readonly inputTokens?: number;
-  readonly outputTokens?: number;
-}
+export type PricedProviderUsage = TokenUsage;
 
 export interface PricedProviderResponse<Response = unknown> {
   readonly response?: Response;
@@ -69,10 +66,7 @@ export function createPricedProviderAdapter<Request, Response>(input: {
     call: async ({ request }) => {
       const result = await input.provider.generateText(request);
       const usage = result.usage;
-      if (
-        usage?.inputTokens === undefined ||
-        usage.outputTokens === undefined
-      ) {
+      if (usage === undefined) {
         throw new LedgerError(
           "VALIDATION_ERROR",
           "provider response omitted token usage",
@@ -82,8 +76,7 @@ export function createPricedProviderAdapter<Request, Response>(input: {
         providerId: input.providerId,
         model: result.model,
         revision: input.pricingRevision,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
+        usage,
       });
       if (cost.currency !== input.currency) {
         throw new LedgerError(
