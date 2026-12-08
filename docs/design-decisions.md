@@ -54,11 +54,11 @@ Provider call and lookup results cross strict discriminated-union schemas. Looku
 
 Reservations have no implicit cap-selection default. `exact` refuses when the revision changed while waiting; `latest` explicitly adopts the policy observed inside the lock. This prevents configuration races from silently changing authorization.
 
-## Shared production storage and AideLabs boundary
+## Shared production storage and host-application boundary
 
-The JSONL store remains the auditable reference implementation for a single host. AideLabs runs separate API and worker processes and already owns a PostgreSQL pool, so `SqlLedgerStore` stores the same immutable event stream in PostgreSQL and receives the host's transaction callback. `SELECT ... FOR UPDATE` on one ledger head serializes cap checks and appends; the ledger does not create a second pool or add `pg` as a runtime dependency. The migration keeps event payloads in JSONB and retains sequence, previous hash, event hash, and a checkpoint head for verification. The Aide adapter requires versioned token pricing and refuses missing usage or currency mismatches as inconclusive.
+The JSONL store remains the auditable reference implementation for a single host. A multi-process host application can use `SqlLedgerStore` to store the same immutable event stream in PostgreSQL and provide its existing transaction callback. `SELECT ... FOR UPDATE` on one ledger head serializes cap checks and appends; the ledger does not create a second pool or add `pg` as a runtime dependency. The migration keeps event payloads in JSONB and retains sequence, previous hash, event hash, and a checkpoint head for verification. The priced-provider adapter requires versioned token pricing and refuses missing usage or currency mismatches as inconclusive.
 
-Zod is intentionally not shared across package boundaries: the ledger validates with Zod 4, while Aide currently uses Zod 3. Plain typed values cross the boundary, avoiding schema-instance/version coupling.
+Zod is intentionally not shared across package boundaries. Host applications should pass plain validated values rather than sharing schema instances across different Zod major versions.
 
 ## Replay growth
 
