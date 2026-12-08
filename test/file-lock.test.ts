@@ -54,7 +54,9 @@ describe("acquireFileLock", () => {
     const first = await acquireFileLock({ directory });
     await expect(
       acquireFileLock({ directory, timeoutMs: 20, retryMs: 2 }),
-    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_TIMEOUT" });
+    ).rejects.toMatchObject<Partial<LedgerError>>({
+      code: "LOCK_TIMEOUT",
+    });
     await first.release();
   });
 
@@ -73,7 +75,9 @@ describe("acquireFileLock", () => {
 
       await expect(
         acquireFileLock({ directory }),
-      ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_STALE" });
+      ).rejects.toMatchObject<Partial<LedgerError>>({
+        code: "LOCK_STALE",
+      });
     },
   );
 
@@ -83,7 +87,9 @@ describe("acquireFileLock", () => {
 
     await expect(
       acquireFileLock({ directory }),
-    ).rejects.toMatchObject<Partial<LedgerError>>({ code: "LOCK_CORRUPT" });
+    ).rejects.toMatchObject<Partial<LedgerError>>({
+      code: "LOCK_CORRUPT",
+    });
   });
 
   it("does not release a lock whose token has changed", async () => {
