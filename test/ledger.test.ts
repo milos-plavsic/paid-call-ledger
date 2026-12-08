@@ -308,9 +308,9 @@ describe("PaidCallLedger caps and policy", () => {
       }),
     ).rejects.toMatchObject({ code: "CAP_EXCEEDED" });
 
-    expect((await ledger.status()).attempts.get(expired.attemptId)?.status).toBe(
-      "EXPIRED",
-    );
+    expect(
+      (await ledger.status()).attempts.get(expired.attemptId)?.status,
+    ).toBe("EXPIRED");
   });
 
   it("never expires an inconclusive attempt", async () => {
