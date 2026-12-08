@@ -16,11 +16,7 @@ const rateScheduleSchema = z
   .array(rateSchema)
   .min(1)
   .superRefine((rates, context) => {
-    if (
-      rates.length === 1 &&
-      rates[0]?.upToContextTokens === undefined
-    )
-      return;
+    if (rates.length === 1 && rates[0]?.upToContextTokens === undefined) return;
     let previous = -1;
     for (const [index, rate] of rates.entries()) {
       if (index === rates.length - 1) {
