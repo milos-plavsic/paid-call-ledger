@@ -218,7 +218,7 @@ describe("PaidCallLedger caps and policy", () => {
       reservationTtlMs: 60_000,
       dayCapTimezone: "America/Los_Angeles",
     });
-    now = new Date("2026-12-03T07:30:00.000Z");
+    now = new Date("2026-12-03T23:30:00.000Z");
     await ledger.reserve({
       logicalKey: "logical-1",
       runId: "run-1",
@@ -227,7 +227,7 @@ describe("PaidCallLedger caps and policy", () => {
       policy: { mode: "latest" },
     });
 
-    now = new Date("2026-12-04T06:30:00.000Z");
+    now = new Date("2026-12-04T07:30:00.000Z");
     await expect(
       ledger.reserve({
         logicalKey: "logical-2",
