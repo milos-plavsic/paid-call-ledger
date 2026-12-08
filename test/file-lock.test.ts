@@ -68,7 +68,7 @@ describe("acquireFileLock", () => {
     await writeFile(
       join(directory, ".ledger.lock"),
       JSON.stringify({
-        pid: 2_147_000_000,
+        pid: 424_242,
         token: "dead-owner",
         acquiredAtMs: Date.now(),
       }),
